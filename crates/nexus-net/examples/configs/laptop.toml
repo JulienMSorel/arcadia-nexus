@@ -1,0 +1,17 @@
+# Tunnel test config for the laptop (P1-03). Copy this file OUT of the repo
+# before you paste real keys into it: device keys are never committed.
+#
+# Keys come from: cargo run -p nexus-net --example keygen
+# Endpoint: the PC's LAN address (ipconfig on the PC, "IPv4 Address").
+
+# This device (the laptop)
+private_key = "PASTE_THIS_DEVICE_PRIVATE_KEY_HERE"
+address = "100.64.0.2"
+listen_port = 41641
+
+# The PC
+[[peer]]
+public_key = "PASTE_OTHER_DEVICE_PUBLIC_KEY_HERE"
+address = "100.64.0.1"
+endpoint = "192.168.1.10:41641"
+persistent_keepalive = 25
