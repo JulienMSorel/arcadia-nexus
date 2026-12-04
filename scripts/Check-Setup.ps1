@@ -11,7 +11,10 @@
   -Install  installs missing tools with winget and rustup (may ask for admin
             for Visual Studio Build Tools).
   -Clone    clones the repo into <Base>\repo if it is not there yet.
-  -Base     the project folder (default E:\Development\Arcadia Nexus).
+  -Branch   the branch -Clone checks out (default main).
+  -Base     the project folder. Default: the folder above the repo when
+            this script runs from <Base>\repo\scripts, else
+            D:\Development\Arcadia Nexus.
 
   Exit code 0 when every required item is OK, 1 otherwise.
   Writes nothing outside -Base except what the installers install.
@@ -19,11 +22,20 @@
 param(
   [switch]$Install,
   [switch]$Clone,
-  [string]$Base = 'E:\Development\Arcadia Nexus',
+  [string]$Base = '',
+  [string]$Branch = 'main',
   [string]$RepoUrl = 'https://github.com/JulienMSorel/arcadia-nexus.git'
 )
 
 $ErrorActionPreference = 'Continue'
+if (-not $Base) {
+  $repoGuess = Split-Path -Parent $PSScriptRoot
+  if ((Split-Path -Leaf $repoGuess) -eq 'repo' -and (Test-Path (Join-Path $repoGuess '.git'))) {
+    $Base = Split-Path -Parent $repoGuess
+  } else {
+    $Base = 'D:\Development\Arcadia Nexus'
+  }
+}
 $results = New-Object System.Collections.ArrayList
 
 function Add-Result([string]$Name, [string]$State, [string]$Detail, [bool]$Required = $true) {
@@ -142,13 +154,13 @@ else { Add-Result 'Claude Code CLI' 'OPTIONAL' 'the Claude desktop app (Code tab
 if (-not (Test-Path $Base)) { New-Item -ItemType Directory -Path $Base -Force | Out-Null }
 $repo = Join-Path $Base 'repo'
 if (-not (Test-Path (Join-Path $repo '.git')) -and $Clone -and (Has-Command 'git')) {
-  git clone $RepoUrl $repo
+  git clone -b $Branch $RepoUrl $repo
 }
 if (Test-Path (Join-Path $repo '.git')) {
   $origin = (git -C $repo remote get-url origin 2>$null) -join ''
   if ($origin -match 'arcadia-nexus') { Add-Result 'Repo clone' 'OK' $repo }
   else { Add-Result 'Repo clone' 'ACTION' "$repo points to '$origin'" }
-} else { Add-Result 'Repo clone' 'MISSING' "git clone $RepoUrl `"$repo`"  (or run with -Clone)" }
+} else { Add-Result 'Repo clone' 'MISSING' "git clone -b $Branch $RepoUrl `"$repo`"  (or run with -Clone)" }
 
 $launcher = Join-Path $Base 'Build-Nexus.cmd'
 if (-not (Test-Path $launcher) -and (Test-Path (Join-Path $repo 'scripts\Build-Nexus.cmd'))) {

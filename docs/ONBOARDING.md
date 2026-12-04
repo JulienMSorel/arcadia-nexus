@@ -89,7 +89,7 @@ Everything is built and tested on Greg's PC (see CLAUDE.md):
 ```
 scripts\Check-Setup.ps1                     # once: is this PC ready?
 scripts\build-windows.ps1 -Root . -NoDeploy # fmt, clippy, test, release build
-Build-Nexus.cmd -Ref <branch>               # same + deploy to E:\Development\Arcadia Nexus
+Build-Nexus.cmd -Ref <branch>               # same + deploy to D:\Development\Arcadia Nexus
 ```
 
 Needed on the PC: Git, GitHub CLI (logged in), Rust stable MSVC with

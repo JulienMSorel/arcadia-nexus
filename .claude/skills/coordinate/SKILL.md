@@ -6,7 +6,7 @@ description: Run Arcadia Nexus as the coordinator thread - plan a phase into tas
 # Coordinate Arcadia Nexus
 
 The coordinator is one Claude Code session **on Greg's PC**, in
-`E:\Development\Arcadia Nexus\repo`. It does not write feature code
+`D:\Development\Arcadia Nexus\repo`. It does not write feature code
 itself: it plans, launches workers, reviews, builds and reports.
 
 ## 1. Load the state
@@ -74,7 +74,7 @@ For each finished worker:
 
 - Which tasks finished, their PRs, test results, what to try.
 - When Greg wants to try it: `Build-Nexus.cmd -Ref <branch>` deploys it to
-  `E:\Development\Arcadia Nexus` (`ArcadiaNexus.exe`, `ArcadiaNexusCoord.exe`).
+  `D:\Development\Arcadia Nexus` (`ArcadiaNexus.exe`, `ArcadiaNexusCoord.exe`).
 - Then launch the next wave. Never merge, force-push or delete branches.
 
 ## 6. Close the phase

@@ -52,11 +52,11 @@ notes from there unless Greg asks.
   building anything visual.
 - Don't merge to `main`, force-push or delete branches without Greg.
 
-## Where work runs: on Greg's PC
+## Where work runs: on Greg's computer
 
-**Everything runs on Greg's PC** (`E:\Development\Arcadia Nexus`): the
+**Everything runs on Greg's computer (PC or laptop)** (`D:\Development\Arcadia Nexus`): the
 coordinator session is a Claude Code session started there (Claude
-desktop app → Code, folder `E:\Development\Arcadia Nexus\repo`, or
+desktop app → Code, folder `D:\Development\Arcadia Nexus\repo`, or
 `claude` in a terminal in that folder). Workers are sub-agents in git
 worktrees on the same PC, so they build and test locally with no upload
 or Remote Control hop. Skills: [coordinate](.claude/skills/coordinate/SKILL.md),
@@ -65,8 +65,8 @@ or Remote Control hop. Skills: [coordinate](.claude/skills/coordinate/SKILL.md),
 - Check the PC once with `scripts\Check-Setup.ps1` (`-Install` installs
   what is missing).
 - Build and test a checkout: `scripts\build-windows.ps1 -Root <folder> -NoDeploy`.
-- Build, test and deploy a branch to `E:\Development\Arcadia Nexus`:
-  `E:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref <branch>` (nothing is
+- Build, test and deploy a branch to `D:\Development\Arcadia Nexus`:
+  `D:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref <branch>` (nothing is
   deployed if anything fails; old files go to `Old`; `BUILD-INFO.txt`).
 - **Cloud sessions** (claude.ai, no PC attached) are a fallback only:
   they write code and run `cargo fmt`, never `cargo build`/`test`; they

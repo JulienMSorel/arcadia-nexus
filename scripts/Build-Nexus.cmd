@@ -1,7 +1,7 @@
 @echo off
 rem Builds Arcadia Nexus from the repo clone next to this file and drops the
 rem binaries here (old versions go to Old). Keep this file in
-rem E:\Development\Arcadia Nexus, next to repo\. Arguments go to the script:
+rem D:\Development\Arcadia Nexus, next to repo\. Arguments go to the script:
 rem   Build-Nexus.cmd                 build + test the current checkout, deploy
 rem   Build-Nexus.cmd -Ref <branch>   fetch and check out a branch first
 rem   Build-Nexus.cmd -NoDeploy       build + test only, copy nothing

@@ -20,7 +20,7 @@ Read this before starting any work, and update it when you finish one.
 |-------|----------|
 | Repo | `JulienMSorel/arcadia-nexus`, public, `MIT OR Apache-2.0`, unrelated to Arcadia Tools |
 | Coordination | One coordinator thread launches up to 3 worker threads, one branch each |
-| Where work runs | Everything on Greg's PC (`E:\Development\Arcadia Nexus`): coordinator session and workers there, local builds; cloud only as fallback |
+| Where work runs | Everything on Greg's computer, PC or laptop (`D:\Development\Arcadia Nexus`): coordinator session and workers there, local builds; cloud only as fallback |
 | Network server | Coordinator + relay on Greg's PC, two forwarded ports, DuckDNS, outside port check; movable to a VPS later |
 | Minecraft | Friends install the app and accept an invite; they see only port 25565. No public address without the app |
 | Platforms | Windows first; Android in phase 5 |
