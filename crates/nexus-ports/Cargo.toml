@@ -1,0 +1,11 @@
+[package]
+name = "nexus-ports"
+description = "Arcadia Nexus: sharing local ports such as a Minecraft server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nexus-core.workspace = true
