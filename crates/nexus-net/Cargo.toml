@@ -7,16 +7,26 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
-# Licences (checked for the whole tree, P1-03): boringtun BSD-3-Clause,
-# wintun MIT, the rest MIT/Apache-2.0/BSD/ISC (ring: Apache-2.0 AND ISC).
-# wintun.dll itself is NOT in the repo; see docs/ONBOARDING.md.
+# Licences (checked for the whole tree, P1-03 and P1-04): boringtun
+# BSD-3-Clause, wintun MIT, rustls Apache-2.0/MIT/ISC, ring Apache-2.0 AND
+# ISC, the rest MIT/Apache-2.0/BSD/ISC. rustls uses the *ring* provider
+# only: no aws-lc-rs, no OpenSSL. wintun.dll itself is NOT in the repo; see
+# docs/ONBOARDING.md.
 [dependencies]
 nexus-core.workspace = true
 boringtun = { version = "0.7.1", default-features = false }
-base64 = "0.22"
-rand_core = { version = "0.6", features = ["getrandom"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
-toml = "0.8"
+serde_json = "1"
+toml = "1.0.7"
 
 [target.'cfg(windows)'.dependencies]
 wintun = "0.5.1"
+
+[dev-dependencies]
+# End-to-end test only: the real coordinator on 127.0.0.1.
+axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
+nexus-coord = { path = "../nexus-coord" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

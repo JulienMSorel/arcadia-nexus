@@ -20,13 +20,13 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::Deserialize;
 
-use crate::keys::{decode_key, KeyError, PrivateKey, KEY_LEN};
+use nexus_core::identity::{KeyError, PrivateKey, PublicKey};
 
 /// Default WireGuard UDP port on every device (docs/ONBOARDING.md, section 3).
-pub const DEFAULT_LISTEN_PORT: u16 = 41641;
+pub const DEFAULT_LISTEN_PORT: u16 = nexus_core::config::DEFAULT_WIREGUARD_PORT;
 
 /// A validated test config.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TestConfig {
     pub private_key: PrivateKey,
     /// This device's virtual IP in `100.64.0.0/16`.
@@ -35,10 +35,23 @@ pub struct TestConfig {
     pub peers: Vec<PeerConfig>,
 }
 
+/// Compares the private key by its bytes (`PrivateKey` has no `==`, so it
+/// is not compared by accident elsewhere).
+impl PartialEq for TestConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.private_key.to_bytes() == other.private_key.to_bytes()
+            && self.address == other.address
+            && self.listen_port == other.listen_port
+            && self.peers == other.peers
+    }
+}
+
+impl Eq for TestConfig {}
+
 /// One peer of a [`TestConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerConfig {
-    pub public_key: [u8; KEY_LEN],
+    pub public_key: PublicKey,
     /// The peer's virtual IP; the only source address accepted from it.
     pub address: Ipv4Addr,
     /// Where the peer's UDP socket is reachable (LAN ip:port for now).
@@ -67,7 +80,10 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::Toml(e) => write!(f, "not a valid test config: {e}"),
-            ConfigError::Key { field, error } => write!(f, "{field}: {error}"),
+            ConfigError::Key { field, error } => write!(
+                f,
+                "{field}: {error} (replace the placeholder with a key from the keygen example)"
+            ),
             ConfigError::Address { field, value } => {
                 write!(f, "{field}: \"{value}\" is not an IPv4 address")
             }
@@ -128,7 +144,11 @@ impl TestConfig {
         let raw: RawConfig =
             toml::from_str(text).map_err(|e| ConfigError::Toml(e.message().to_string()))?;
 
-        let private_key = PrivateKey::from_bytes(parse_key("private_key", &raw.private_key)?);
+        let private_key =
+            PrivateKey::from_base64(&raw.private_key).map_err(|error| ConfigError::Key {
+                field: "private_key".to_string(),
+                error,
+            })?;
         let own_public = private_key.public_key();
         let address = parse_device_ip("address", &raw.address)?;
         let listen_port = raw.listen_port.unwrap_or(DEFAULT_LISTEN_PORT);
@@ -179,8 +199,8 @@ impl TestConfig {
     }
 }
 
-fn parse_key(field: &str, text: &str) -> Result<[u8; KEY_LEN], ConfigError> {
-    decode_key(text).map_err(|error| ConfigError::Key {
+fn parse_key(field: &str, text: &str) -> Result<PublicKey, ConfigError> {
+    PublicKey::from_base64(text).map_err(|error| ConfigError::Key {
         field: field.to_string(),
         error,
     })
@@ -215,7 +235,7 @@ fn parse_endpoint(peer: usize, text: &str) -> Result<SocketAddr, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::encode_key;
+    use nexus_core::identity::KEY_LEN;
 
     struct Keys {
         own: PrivateKey,
@@ -243,7 +263,7 @@ persistent_keepalive = 25
 {extra_peer}
 "#,
             k.own.to_base64(),
-            encode_key(&k.peer.public_key())
+            k.peer.public_key().to_base64()
         )
     }
 
@@ -251,7 +271,7 @@ persistent_keepalive = 25
     fn parses_a_valid_config_with_defaults() {
         let k = keys();
         let cfg = TestConfig::from_toml_str(&config_text(&k, "")).unwrap();
-        assert_eq!(cfg.private_key, k.own);
+        assert_eq!(cfg.private_key.to_bytes(), k.own.to_bytes());
         assert_eq!(cfg.address, Ipv4Addr::new(100, 64, 0, 1));
         assert_eq!(cfg.listen_port, DEFAULT_LISTEN_PORT);
         assert_eq!(
@@ -350,8 +370,8 @@ persistent_keepalive = 25
     #[test]
     fn rejects_self_and_duplicate_peers() {
         let k = keys();
-        let own_pub = encode_key(&k.own.public_key());
-        let peer_pub = encode_key(&k.peer.public_key());
+        let own_pub = k.own.public_key().to_base64();
+        let peer_pub = k.peer.public_key().to_base64();
 
         let text = config_text(&k, "").replace(&peer_pub, &own_pub);
         assert_eq!(
@@ -365,7 +385,9 @@ persistent_keepalive = 25
             Err(ConfigError::PeerUsesOwnAddress { peer: 1 })
         );
 
-        let third = encode_key(&PrivateKey::from_bytes([3; KEY_LEN]).public_key());
+        let third = PrivateKey::from_bytes([3; KEY_LEN])
+            .public_key()
+            .to_base64();
         let dup_address = format!(
             "[[peer]]\npublic_key = \"{third}\"\naddress = \"100.64.0.2\"\nendpoint = \"192.168.1.30:41641\"\n"
         );
@@ -395,7 +417,7 @@ persistent_keepalive = 25
             text.replace("PASTE_THIS_DEVICE_PRIVATE_KEY_HERE", &own.to_base64())
                 .replace(
                     "PASTE_OTHER_DEVICE_PUBLIC_KEY_HERE",
-                    &encode_key(&other.public_key()),
+                    &other.public_key().to_base64(),
                 )
         };
 

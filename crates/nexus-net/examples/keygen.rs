@@ -8,12 +8,12 @@
 //! public key in the OTHER device's config (`[[peer]] public_key`). Never
 //! commit either.
 
-use nexus_net::keys::{encode_key, PrivateKey};
+use nexus_core::identity::PrivateKey;
 
 fn main() {
     let private = PrivateKey::generate();
     println!("private_key = \"{}\"", private.to_base64());
-    println!("public_key  = \"{}\"", encode_key(&private.public_key()));
+    println!("public_key  = \"{}\"", private.public_key().to_base64());
     println!();
     println!("private_key goes in THIS device's config.");
     println!("public_key goes in the OTHER device's config, under [[peer]].");

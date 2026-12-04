@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 
 use boringtun::noise::{Packet, Tunn};
 
-use crate::keys::KEY_LEN;
+use nexus_core::identity::KEY_LEN;
 
 const IPV4_MIN_HEADER: usize = 20;
 
@@ -46,42 +46,70 @@ pub enum DatagramRoute {
     Drop,
 }
 
-/// The peers of one device, by virtual IP and by public key.
+/// The peers of one device, by virtual IP and by public key. Each peer has
+/// an index (the upper 24 bits of its WireGuard session indices); indices
+/// of removed peers are not reused by the engine, so a late datagram of a
+/// removed peer never reaches a new one.
 #[derive(Debug, Clone)]
 pub struct PeerTable {
     own_address: Ipv4Addr,
-    addresses: Vec<Ipv4Addr>,
+    entries: HashMap<usize, (Ipv4Addr, [u8; KEY_LEN])>,
     by_address: HashMap<Ipv4Addr, usize>,
     by_key: HashMap<[u8; KEY_LEN], usize>,
 }
 
 impl PeerTable {
     /// `peers` in config order: (virtual IP, public key). The position is
-    /// the peer index used everywhere else.
+    /// the peer index.
     pub fn new(
         own_address: Ipv4Addr,
         peers: impl IntoIterator<Item = (Ipv4Addr, [u8; KEY_LEN])>,
     ) -> Self {
         let mut table = PeerTable {
             own_address,
-            addresses: Vec::new(),
+            entries: HashMap::new(),
             by_address: HashMap::new(),
             by_key: HashMap::new(),
         };
         for (i, (address, key)) in peers.into_iter().enumerate() {
-            table.addresses.push(address);
-            table.by_address.insert(address, i);
-            table.by_key.insert(key, i);
+            table.insert(i, address, key);
         }
         table
     }
 
+    /// Adds a peer at `index`. The caller removes any peer that used the
+    /// same index, address or key first.
+    pub fn insert(&mut self, index: usize, address: Ipv4Addr, key: [u8; KEY_LEN]) {
+        self.entries.insert(index, (address, key));
+        self.by_address.insert(address, index);
+        self.by_key.insert(key, index);
+    }
+
+    /// Forgets the peer at `index`; true if there was one.
+    pub fn remove(&mut self, index: usize) -> bool {
+        let Some((address, key)) = self.entries.remove(&index) else {
+            return false;
+        };
+        if self.by_address.get(&address) == Some(&index) {
+            self.by_address.remove(&address);
+        }
+        if self.by_key.get(&key) == Some(&index) {
+            self.by_key.remove(&key);
+        }
+        true
+    }
+
+    /// The peer that has virtual IP `address`.
+    pub fn peer_by_address(&self, address: Ipv4Addr) -> Option<usize> {
+        self.by_address.get(&address).copied()
+    }
+
     pub fn len(&self) -> usize {
-        self.addresses.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.addresses.is_empty()
+        self.entries.is_empty()
     }
 
     /// The peer for a packet read from the adapter.
@@ -110,7 +138,7 @@ impl PeerTable {
             Ok(Packet::PacketData(p)) => p.receiver_idx,
         };
         let peer = (receiver_idx >> 8) as usize;
-        if peer < self.len() {
+        if self.entries.contains_key(&peer) {
             DatagramRoute::Peer(peer)
         } else {
             DatagramRoute::Drop
@@ -121,8 +149,8 @@ impl PeerTable {
     /// must come from that peer's virtual IP and be addressed to us, so a
     /// peer cannot pretend to be another device.
     pub fn inbound_allowed(&self, peer: usize, packet: &[u8]) -> bool {
-        match (ipv4_addresses(packet), self.addresses.get(peer)) {
-            (Some((src, dst)), Some(&peer_address)) => {
+        match (ipv4_addresses(packet), self.entries.get(&peer)) {
+            (Some((src, dst)), Some(&(peer_address, _))) => {
                 src == peer_address && dst == self.own_address
             }
             _ => false,
@@ -224,6 +252,34 @@ pub(crate) mod tests {
 
         assert_eq!(t.route_datagram(b"hello"), DatagramRoute::Drop);
         assert_eq!(t.route_datagram(&[]), DatagramRoute::Drop);
+    }
+
+    #[test]
+    fn peers_can_be_added_and_removed() {
+        let mut t = table();
+        assert!(t.remove(0));
+        assert!(!t.remove(0));
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t.route_outbound(&ipv4_header(ME, LAPTOP, 20)),
+            OutboundRoute::DropNoPeer(LAPTOP)
+        );
+        assert_eq!(t.peer_by_key(&[2; KEY_LEN]), None);
+        assert!(!t.inbound_allowed(0, &ipv4_header(LAPTOP, ME, 20)));
+        let mut data = vec![0u8; 32];
+        data[0] = 4;
+        data[4..8].copy_from_slice(&0x0001u32.to_le_bytes());
+        assert_eq!(t.route_datagram(&data), DatagramRoute::Drop);
+
+        // The laptop comes back under a new index.
+        t.insert(7, LAPTOP, [2; KEY_LEN]);
+        assert_eq!(t.peer_by_address(LAPTOP), Some(7));
+        assert_eq!(t.peer_by_key(&[2; KEY_LEN]), Some(7));
+        data[4..8].copy_from_slice(&0x0701u32.to_le_bytes());
+        assert_eq!(t.route_datagram(&data), DatagramRoute::Peer(7));
+        assert!(t.inbound_allowed(7, &ipv4_header(LAPTOP, ME, 20)));
+        // The phone is untouched.
+        assert_eq!(t.peer_by_address(PHONE), Some(1));
     }
 
     #[test]
