@@ -4,17 +4,33 @@ Read this before starting any work, and update it when you finish one.
 
 ## 1. State
 
-- Phase 0 is on branch `claude/phase-0-coordinator` (PR to `main`): rules
-  (`CLAUDE.md`), skills (`coordinate`, `worker`, `share-project-memory`),
-  docs, PC scripts (`scripts/Check-Setup.ps1`, `scripts/build-windows.ps1`,
-  `scripts/Build-Nexus.cmd`) and a Cargo workspace with seven placeholder
-  crates. Only `nexus-core::vip` has real logic (virtual IP allocation).
-- **Built and tested on Greg's laptop** (2026-12-04, commit `446e202`):
-  `Check-Setup.ps1` all OK (GitHub CLI logged in), and
-  `Build-Nexus.cmd -Ref claude/phase-0-coordinator` passed fmt, clippy,
-  test and release build, and deployed both exe files. The PC has not
-  been set up yet.
-- Next: phase 1 wave 1 (P1-01, P1-02, P1-03 in [TASKS.md](TASKS.md)).
+- Phase 0 is merged into `main` (PR #1): rules (`CLAUDE.md`), skills
+  (`coordinate`, `worker`, `share-project-memory`), docs, PC scripts and the
+  Cargo workspace. Built and tested on Greg's laptop (2026-12-04).
+- **Phase 1 wave 1 is in review** (2026-12-04). Each branch passed
+  `build-windows.ps1 -NoDeploy` (fmt, clippy, test, release build) on Greg's
+  computer:
+  - P1-01 PR #2 `claude/P1-01-identity-config`: `nexus-core` gets
+    `identity` (X25519, WireGuard base64), `device`, `config`
+    (`defaults_version` upgrade) and `permissions`.
+  - P1-02 PR #3 `claude/P1-02-coordinator-api`: the coordinator API
+    (`/v1/register`, `peers`, `endpoint`, `whoami`, `info`), with a SQLite
+    store, a pinned self-signed TLS certificate, and `invite`/`serve` CLI
+    commands in en + es.
+  - P1-03 PR #4 `claude/P1-03-tunnel`: a wintun + boringtun tunnel from a
+    static config, with `tunnel` and `keygen` examples. **Untested:** the real
+    LAN ping between PC and laptop (needs admin and `wintun.dll`; steps in
+    ONBOARDING 6.1).
+- The three PRs conflict in `Cargo.lock` and `docs/ONBOARDING.md`. The
+  coordinator merges `main` into the remaining branches after each merge.
+- Known duplication, to remove in P1-04: `nexus-coord` (`api.rs`) and
+  `nexus-net` (`keys.rs`, `test_config.rs`) have their own key and role
+  types instead of `nexus-core`'s. They also use different versions of
+  `toml` and `base64`.
+- Open for Greg: the guest port list applies to every owner device
+  (P1-01). Should it be per device instead?
+- Next: Greg reviews and merges #2 to #4 and runs the P1-03 ping test; then
+  wave 2 (P1-04 agent loop, P1-06 DuckDNS and port check).
 
 ## 2. Decisions (grill, 2026-12-04)
 
