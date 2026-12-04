@@ -11,6 +11,7 @@
 //! - 0: files without `defaults_version`.
 //! - 1: `defaults_version`, `device_name`, `coordinator`,
 //!   `coordinator_fingerprint`, `wireguard_port`.
+//! - 2: `advertised_endpoint`, `sync_interval_secs` (agent loop, P1-04).
 //!
 //! When a version changes the meaning of a key (rename, new unit, new
 //! default that should replace the old one), add a step to `STEPS` and bump
@@ -24,10 +25,13 @@ use serde::Serialize;
 use toml::{Table, Value};
 
 /// The `defaults_version` this build writes.
-pub const CURRENT_DEFAULTS_VERSION: u32 = 1;
+pub const CURRENT_DEFAULTS_VERSION: u32 = 2;
 
 /// Default UDP port for WireGuard (and the relay on the PC).
 pub const DEFAULT_WIREGUARD_PORT: u16 = 41641;
+
+/// Default seconds between two syncs with the coordinator.
+pub const DEFAULT_SYNC_INTERVAL_SECS: u32 = 15;
 
 /// The device's settings.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -44,6 +48,15 @@ pub struct Config {
     pub coordinator_fingerprint: String,
     /// Local UDP port for WireGuard.
     pub wireguard_port: u16,
+    /// WireGuard endpoint other devices should use to reach this one, as
+    /// `host:port` (for example `example.duckdns.org:41641`). Empty means
+    /// "the public IP the coordinator sees, with `wireguard_port`". Set it
+    /// on the device that hosts the coordinator, which the coordinator sees
+    /// as `127.0.0.1`.
+    pub advertised_endpoint: String,
+    /// Seconds between two syncs with the coordinator (peers and own
+    /// endpoint).
+    pub sync_interval_secs: u32,
     /// Keys this version does not know, kept as they were so saving the
     /// file never loses them.
     #[serde(flatten)]
@@ -58,6 +71,8 @@ impl Default for Config {
             coordinator: String::new(),
             coordinator_fingerprint: String::new(),
             wireguard_port: DEFAULT_WIREGUARD_PORT,
+            advertised_endpoint: String::new(),
+            sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
             extra: BTreeMap::new(),
         }
     }
@@ -117,11 +132,15 @@ pub fn parse(text: &str) -> Result<Loaded, ConfigError> {
 }
 
 /// One step per version: `STEPS[n]` turns version `n` into `n + 1`.
-const STEPS: [fn(&mut Table); CURRENT_DEFAULTS_VERSION as usize] = [step_0_to_1];
+const STEPS: [fn(&mut Table); CURRENT_DEFAULTS_VERSION as usize] = [step_0_to_1, step_1_to_2];
 
 /// Version 1 only introduced `defaults_version`; every field is filled
 /// from the defaults.
 fn step_0_to_1(_: &mut Table) {}
+
+/// Version 2 only added `advertised_endpoint` and `sync_interval_secs`;
+/// both are filled from the defaults.
+fn step_1_to_2(_: &mut Table) {}
 
 /// Upgrades a parsed config file of any version to the current version.
 /// Never fails: missing keys get their default, wrong types are reset (and
@@ -145,6 +164,10 @@ pub fn upgrade(mut table: Table) -> Loaded {
     let coordinator_fingerprint =
         take(t, "coordinator_fingerprint", r).unwrap_or(defaults.coordinator_fingerprint);
     let wireguard_port = take(t, "wireguard_port", r).unwrap_or(defaults.wireguard_port);
+    let advertised_endpoint =
+        take(t, "advertised_endpoint", r).unwrap_or(defaults.advertised_endpoint);
+    let sync_interval_secs =
+        take(t, "sync_interval_secs", r).unwrap_or(defaults.sync_interval_secs);
 
     let config = Config {
         defaults_version: from_version.max(CURRENT_DEFAULTS_VERSION),
@@ -152,6 +175,8 @@ pub fn upgrade(mut table: Table) -> Loaded {
         coordinator,
         coordinator_fingerprint,
         wireguard_port,
+        advertised_endpoint,
+        sync_interval_secs,
         extra: table.into_iter().collect(),
     };
     Loaded {
@@ -218,15 +243,62 @@ mod tests {
         let v1 = "defaults_version = 1\nwireguard_port = 51820\n";
         let loaded = parse(v1).unwrap();
         assert_eq!(loaded.from_version, 1);
-        assert!(!loaded.needs_save());
+        assert!(loaded.needs_save());
         assert_eq!(loaded.config.wireguard_port, 51820);
         assert_eq!(loaded.config.device_name, "");
         assert_eq!(loaded.config.defaults_version, CURRENT_DEFAULTS_VERSION);
     }
 
     #[test]
+    fn upgrades_version_1_to_2_with_agent_defaults() {
+        let v1 = "defaults_version = 1\n\
+                  device_name = \"PC\"\n\
+                  coordinator = \"example.duckdns.org:8443\"\n\
+                  coordinator_fingerprint = \"AB:CD\"\n\
+                  wireguard_port = 41641\n";
+        let loaded = parse(v1).unwrap();
+        assert_eq!(loaded.from_version, 1);
+        assert!(loaded.needs_save());
+        assert!(loaded.reset.is_empty());
+        let c = &loaded.config;
+        assert_eq!(c.defaults_version, 2);
+        assert_eq!(c.device_name, "PC");
+        assert_eq!(c.coordinator, "example.duckdns.org:8443");
+        assert_eq!(c.coordinator_fingerprint, "AB:CD");
+        assert_eq!(c.wireguard_port, 41641);
+        assert_eq!(c.advertised_endpoint, "");
+        assert_eq!(c.sync_interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
+        assert!(c.extra.is_empty());
+        let saved = c.to_toml().unwrap();
+        assert!(saved.contains("advertised_endpoint = \"\""), "{saved}");
+        assert!(saved.contains("sync_interval_secs = 15"), "{saved}");
+        let again = parse(&saved).unwrap();
+        assert_eq!(&again.config, c);
+        assert!(!again.needs_save());
+    }
+
+    #[test]
+    fn version_2_keeps_agent_settings_and_resets_bad_ones() {
+        let v2 = "defaults_version = 2\n\
+                  advertised_endpoint = \"example.duckdns.org:41641\"\n\
+                  sync_interval_secs = 30\n";
+        let loaded = parse(v2).unwrap();
+        assert!(!loaded.needs_save());
+        assert_eq!(
+            loaded.config.advertised_endpoint,
+            "example.duckdns.org:41641"
+        );
+        assert_eq!(loaded.config.sync_interval_secs, 30);
+
+        let bad = parse("defaults_version = 2\nsync_interval_secs = -5\n").unwrap();
+        assert_eq!(bad.config.sync_interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
+        assert_eq!(bad.reset, ["sync_interval_secs"]);
+        assert!(bad.needs_save());
+    }
+
+    #[test]
     fn keeps_unknown_fields_when_saving() {
-        let text = "defaults_version = 1\n\
+        let text = "defaults_version = 2\n\
                     device_name = \"Laptop\"\n\
                     future_flag = true\n\
                     [future_section]\n\
@@ -253,7 +325,7 @@ mod tests {
 
     #[test]
     fn wrong_types_are_reset_to_defaults_instead_of_failing() {
-        let text = "defaults_version = 1\n\
+        let text = "defaults_version = 2\n\
                     wireguard_port = \"not a port\"\n\
                     device_name = 42\n\
                     coordinator = \"example.duckdns.org:8443\"\n";
