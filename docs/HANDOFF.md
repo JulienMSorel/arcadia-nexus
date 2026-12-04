@@ -27,8 +27,8 @@ Read this before starting any work, and update it when you finish one.
   `nexus-net` (`keys.rs`, `test_config.rs`) have their own key and role
   types instead of `nexus-core`'s. They also use different versions of
   `toml` and `base64`.
-- Open for Greg: the guest port list applies to every owner device
-  (P1-01). Should it be per device instead?
+- Decided 2026-12-04: guest ports are per owner device (section 2). P1-01
+  is being updated; the coordinator follows in P1-08.
 - Next: Greg reviews and merges #2 to #4 and runs the P1-03 ping test; then
   wave 2 (P1-04 agent loop, P1-06 DuckDNS and port check).
 
@@ -41,6 +41,7 @@ Read this before starting any work, and update it when you finish one.
 | Where work runs | Everything on Greg's computer, PC or laptop (`D:\Development\Arcadia Nexus`): coordinator session and workers there, local builds; cloud only as fallback |
 | Network server | Coordinator + relay on Greg's PC, two forwarded ports, DuckDNS, outside port check; movable to a VPS later |
 | Minecraft | Friends install the app and accept an invite; they see only port 25565. No public address without the app |
+| Guest ports | Per owner device: a guest with 25565 on the PC does not see or reach the laptop (decided 2026-12-04) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
