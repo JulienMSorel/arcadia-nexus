@@ -1,6 +1,10 @@
 //! Logic shared by every Arcadia Nexus crate. No I/O here: everything is
 //! plain data and pure functions so it can be unit tested anywhere.
 
+pub mod config;
+pub mod device;
+pub mod identity;
+pub mod permissions;
 pub mod vip;
 
 /// Workspace version, shared by every crate.
