@@ -9,7 +9,6 @@
 
 use std::process::ExitCode;
 
-use nexus_net::keys::encode_key;
 use nexus_net::{run_tunnel, TestConfig};
 
 fn main() -> ExitCode {
@@ -35,7 +34,7 @@ fn main() -> ExitCode {
     println!("this device: {}", config.address);
     println!(
         "this device's public key: {}",
-        encode_key(&config.private_key.public_key())
+        config.private_key.public_key()
     );
     for peer in &config.peers {
         println!(
