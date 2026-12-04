@@ -68,7 +68,7 @@ private key never leaves it.
 
 | Crate | Kind | Holds |
 |-------|------|-------|
-| `nexus-core` | lib | identity, config with `defaults_version` upgrades, permissions, virtual IPs (`vip`), protocol types; no I/O |
+| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), protocol types (later); no I/O |
 | `nexus-net` | lib | boringtun tunnels, wintun adapter, endpoint discovery, hole punching, relay client |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay, DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
