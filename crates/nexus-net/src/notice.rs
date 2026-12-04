@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::adapter::{ADAPTER_NAME, PREFIX_LEN};
 use crate::agent::AgentEvent;
 use crate::engine::{DropCounts, Event, PeerStatus};
+use crate::relay_client::RelayEvent;
 
 /// Something the tunnel or the agent loop has to say.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub enum Notice {
     Warning(String),
     /// From the agent loop.
     Agent(AgentEvent),
+    /// From the relay connection.
+    Relay(RelayEvent),
 }
 
 /// Where notices go. Called from several threads.
@@ -63,6 +66,18 @@ impl fmt::Display for Notice {
             }
             Notice::Warning(e) => write!(f, "{e}"),
             Notice::Agent(event) => write!(f, "{event:?}"),
+            Notice::Relay(RelayEvent::Connected) => write!(f, "connected to the relay"),
+            Notice::Relay(RelayEvent::Disconnected { error, retry_in }) => write!(
+                f,
+                "relay connection down: {error}; next try in {} s",
+                retry_in.as_secs()
+            ),
+            Notice::Relay(RelayEvent::Refused { to, reason }) => {
+                write!(
+                    f,
+                    "the relay refused to forward to device #{to}: {reason:?}"
+                )
+            }
         }
     }
 }

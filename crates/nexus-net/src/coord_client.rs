@@ -315,7 +315,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Reads the API's error code out of an error body (`{"error": "..."}`).
-fn error_code(body: &[u8]) -> ErrorCode {
+pub(crate) fn error_code(body: &[u8]) -> ErrorCode {
     serde_json::from_slice::<proto::ErrorResponse>(body)
         .map(|e| e.error)
         .unwrap_or(ErrorCode::Unknown)
@@ -434,13 +434,7 @@ impl CoordClient {
         bearer: Option<&Secret>,
         body: Option<&[u8]>,
     ) -> Result<Vec<u8>, CoordError> {
-        let tcp = self.connect()?;
-        let server_name = ServerName::try_from(self.host.clone())
-            .unwrap_or_else(|_| ServerName::try_from(FALLBACK_SERVER_NAME).expect("valid name"));
-        let conn = ClientConnection::new(self.tls.clone(), server_name)
-            .map_err(|e| CoordError::Tls(e.to_string()))?;
-        let mut stream = StreamOwned::new(conn, tcp);
-
+        let mut stream = self.connect_tls()?;
         let request = build_request(method, &self.address(), path, bearer, body);
         stream
             .write_all(&request)
@@ -479,6 +473,20 @@ impl CoordClient {
         }
     }
 
+    /// A TLS connection to the coordinator that accepts only the pinned
+    /// certificate (the handshake runs on the first read or write). The
+    /// socket has the client's read and write timeouts.
+    pub(crate) fn connect_tls(
+        &self,
+    ) -> Result<StreamOwned<ClientConnection, TcpStream>, CoordError> {
+        let tcp = self.connect()?;
+        let server_name = ServerName::try_from(self.host.clone())
+            .unwrap_or_else(|_| ServerName::try_from(FALLBACK_SERVER_NAME).expect("valid name"));
+        let conn = ClientConnection::new(self.tls.clone(), server_name)
+            .map_err(|e| CoordError::Tls(e.to_string()))?;
+        Ok(StreamOwned::new(conn, tcp))
+    }
+
     fn connect(&self) -> Result<TcpStream, CoordError> {
         let address = self.address();
         let addrs: Vec<SocketAddr> = match self.host.parse::<IpAddr>() {
@@ -511,7 +519,7 @@ impl CoordClient {
 }
 
 /// Maps an I/O error from the TLS stream, telling a wrong certificate apart.
-fn io_error(e: std::io::Error) -> CoordError {
+pub(crate) fn io_error(e: std::io::Error) -> CoordError {
     if let Some(tls) = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>()) {
         return match tls {
             rustls::Error::InvalidCertificate(_) => CoordError::WrongCertificate,

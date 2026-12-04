@@ -14,7 +14,7 @@ use crate::engine::PeerSpec;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerChange {
     /// A peer the engine does not have yet (or one replaced because its
-    /// virtual IP or keepalive changed).
+    /// virtual IP, keepalive or device id changed).
     Add(PeerSpec),
     /// A peer the coordinator no longer lists.
     Remove {
@@ -50,7 +50,8 @@ pub fn diff(current: &[PeerSpec], desired: &[PeerSpec]) -> Vec<PeerChange> {
             }),
             Some(new)
                 if new.address != peer.address
-                    || new.persistent_keepalive != peer.persistent_keepalive =>
+                    || new.persistent_keepalive != peer.persistent_keepalive
+                    || new.device_id != peer.device_id =>
             {
                 removes.push(PeerChange::Remove {
                     public_key: peer.public_key,
@@ -88,6 +89,7 @@ pub fn diff(current: &[PeerSpec], desired: &[PeerSpec]) -> Vec<PeerChange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_core::device::DeviceId;
     use nexus_core::identity::PrivateKey;
 
     fn key(n: u8) -> PublicKey {
@@ -100,6 +102,7 @@ mod tests {
             address: Ipv4Addr::new(100, 64, 0, n),
             endpoint: endpoint.map(|e| e.parse().unwrap()),
             persistent_keepalive: Some(25),
+            device_id: Some(DeviceId(u64::from(n))),
         }
     }
 
@@ -159,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_virtual_ip_or_keepalive_replaces_the_peer() {
+    fn a_new_virtual_ip_keepalive_or_device_id_replaces_the_peer() {
         let current = vec![spec(1, Some("203.0.113.1:41641"))];
         let mut moved = spec(1, Some("203.0.113.1:41641"));
         moved.address = Ipv4Addr::new(100, 64, 0, 9);
@@ -176,6 +179,9 @@ mod tests {
         let mut quiet = spec(1, Some("203.0.113.1:41641"));
         quiet.persistent_keepalive = None;
         assert_eq!(diff(&current, std::slice::from_ref(&quiet)).len(), 2);
+        let mut renumbered = spec(1, Some("203.0.113.1:41641"));
+        renumbered.device_id = Some(DeviceId(9));
+        assert_eq!(diff(&current, std::slice::from_ref(&renumbered)).len(), 2);
     }
 
     #[test]

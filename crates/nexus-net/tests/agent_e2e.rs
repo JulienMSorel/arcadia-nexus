@@ -4,63 +4,22 @@
 //! other as a peer (key, virtual IP, endpoint); then the two engines
 //! handshake over real UDP sockets on localhost and carry a ping.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+mod common;
+
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nexus_coord::store::Store;
-use nexus_coord::{cli, server, tls};
+use common::{ping, start_coordinator, Coordinator};
 use nexus_core::device::Role;
 use nexus_core::identity::PrivateKey;
 use nexus_core::proto::ErrorCode;
 use nexus_net::agent::{self, AgentEvent};
 use nexus_net::engine::{Engine, Output};
 use nexus_net::{Agent, AgentSettings, CoordClient, CoordError, Identity, Secret};
-
-struct Coordinator {
-    addr: SocketAddr,
-    fingerprint: String,
-    store: Arc<Store>,
-    handle: axum_server::Handle<SocketAddr>,
-    _runtime: tokio::runtime::Runtime,
-    _dir: tempfile::TempDir,
-}
-
-impl Drop for Coordinator {
-    fn drop(&mut self) {
-        self.handle.shutdown();
-    }
-}
-
-fn start_coordinator() -> Coordinator {
-    let dir = tempfile::tempdir().unwrap();
-    let material = tls::load_or_create(dir.path()).unwrap();
-    let store = Arc::new(Store::open(&dir.path().join(cli::DB_FILE)).unwrap());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = axum_server::Handle::new();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    {
-        let _guard = runtime.enter();
-        let serving = server::serve(listener, store.clone(), &material, handle.clone()).unwrap();
-        runtime.spawn(serving);
-    }
-    Coordinator {
-        addr,
-        fingerprint: material.fingerprint,
-        store,
-        handle,
-        _runtime: runtime,
-        _dir: dir,
-    }
-}
 
 /// A device: its UDP socket (the WireGuard port), key and agent.
 struct Device {
@@ -138,19 +97,6 @@ fn pump(
     })
 }
 
-/// An ICMP echo request from `src` to `dst`.
-fn ping(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
-    let mut p = vec![0u8; 28];
-    p[0] = 0x45;
-    p[2..4].copy_from_slice(&28u16.to_be_bytes());
-    p[8] = 64;
-    p[9] = 1;
-    p[12..16].copy_from_slice(&src.octets());
-    p[16..20].copy_from_slice(&dst.octets());
-    p[20] = 8;
-    p
-}
-
 #[test]
 fn two_agents_find_each_other_through_the_coordinator() {
     let coord = start_coordinator();
@@ -201,8 +147,14 @@ fn two_agents_find_each_other_through_the_coordinator() {
     assert!(pc_events.contains(&AgentEvent::EndpointReported(pc_endpoint)));
     assert!(
         pc_out.to_network.is_empty(),
-        "no endpoint: no handshake yet"
+        "no endpoint: no direct handshake yet"
     );
+    // Peers without an endpoint start on the relay (not carried here: the
+    // direct path works and wins as soon as the endpoint is known).
+    assert!(pc_out
+        .to_relay
+        .iter()
+        .any(|(id, _)| *id == laptop.identity.device_id));
 
     let (laptop_out, laptop_events, _) = laptop.agent.step();
     assert!(

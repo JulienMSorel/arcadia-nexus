@@ -1,7 +1,8 @@
 //! Windows I/O around the [`Engine`]: the wintun adapter and the UDP
-//! socket, plus the agent loop's thread when there is one. Everything here
-//! is thin glue; decisions live in the pure modules. Needs admin (the
-//! adapter) and `wintun.dll` next to the exe.
+//! socket, plus the agent loop's thread and the relay connection when
+//! there is an agent. Everything here is thin glue; decisions live in the
+//! pure modules. Needs admin (the adapter) and `wintun.dll` next to the
+//! exe.
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::Command;
@@ -17,6 +18,8 @@ use crate::adapter::{
 use crate::agent::Agent;
 use crate::engine::{Engine, Output};
 use crate::notice::{Notice, Notify};
+use crate::relay_client::RelayInbound;
+use crate::transport::Transport;
 
 /// How often the WireGuard timers run.
 const TICK: Duration = Duration::from_millis(250);
@@ -25,8 +28,9 @@ const NETSH_ATTEMPTS: u32 = 5;
 
 /// Brings the adapter and tunnels up and runs until the process is stopped
 /// (Ctrl+C; Windows removes the wintun adapter when the process exits).
-/// With an `agent`, its sync loop runs on its own thread. Returns only on
-/// an error.
+/// With an `agent`, its sync loop runs on its own thread and peers that
+/// cannot be reached directly go through the relay. Returns only on an
+/// error.
 pub fn run(
     engine: Arc<Mutex<Engine>>,
     listen_port: u16,
@@ -71,14 +75,24 @@ pub fn run(
     );
     notify(Notice::Listening { port: listen_port });
 
-    let start = lock(&engine).start();
-    carry_out(start, &socket, &session, &notify);
+    // The relay connection opens only when a peer first needs it.
+    let (relay, relay_rx) = match &agent {
+        Some(agent) => {
+            let (client, rx) = agent.relay_client();
+            (Some(client), Some(rx))
+        }
+        None => (None, None),
+    };
+    let transport = Transport::new(socket.clone(), relay);
 
-    // Adapter -> encrypt -> UDP.
+    let start = lock(&engine).start();
+    carry_out(start, &transport, &session, &notify);
+
+    // Adapter -> encrypt -> UDP or relay.
     {
-        let (engine, socket, session, notify) = (
+        let (engine, transport, session, notify) = (
             engine.clone(),
-            socket.clone(),
+            transport.clone(),
             session.clone(),
             notify.clone(),
         );
@@ -90,15 +104,15 @@ pub fn run(
                     return;
                 }
             };
-            carry_out(out, &socket, &session, &notify);
+            carry_out(out, &transport, &session, &notify);
         });
     }
 
-    // Timers, plus the status now and then.
+    // Timers and path checks, plus the status now and then.
     {
-        let (engine, socket, session, notify) = (
+        let (engine, transport, session, notify) = (
             engine.clone(),
-            socket.clone(),
+            transport.clone(),
             session.clone(),
             notify.clone(),
         );
@@ -107,7 +121,7 @@ pub fn run(
             loop {
                 thread::sleep(TICK);
                 let out = lock(&engine).tick();
-                carry_out(out, &socket, &session, &notify);
+                carry_out(out, &transport, &session, &notify);
                 if Instant::now() >= next_status {
                     next_status += status_every;
                     let (peers, drops) = {
@@ -120,14 +134,35 @@ pub fn run(
         });
     }
 
+    // Relay -> decrypt -> adapter, and the relay's own news.
+    if let Some(relay_rx) = relay_rx {
+        let (engine, transport, session, notify) = (
+            engine.clone(),
+            transport.clone(),
+            session.clone(),
+            notify.clone(),
+        );
+        thread::spawn(move || {
+            for inbound in relay_rx {
+                match inbound {
+                    RelayInbound::Deliver { from, payload } => {
+                        let out = lock(&engine).handle_relayed(from, &payload);
+                        carry_out(out, &transport, &session, &notify);
+                    }
+                    RelayInbound::Event(event) => notify(Notice::Relay(event)),
+                }
+            }
+        });
+    }
+
     // The agent loop: peers from the coordinator.
     if let Some(agent) = agent {
-        let (socket, session, notify) = (socket.clone(), session.clone(), notify.clone());
+        let (transport, session, notify) = (transport.clone(), session.clone(), notify.clone());
         thread::spawn(move || {
             let never = AtomicBool::new(false);
             let events = notify.clone();
             agent.run(
-                |out| carry_out(out, &socket, &session, &notify),
+                |out| carry_out(out, &transport, &session, &notify),
                 |event| events(Notice::Agent(event)),
                 &never,
             );
@@ -140,7 +175,7 @@ pub fn run(
         match socket.recv_from(&mut buf) {
             Ok((n, src)) => {
                 let out = lock(&engine).handle_datagram(src, &buf[..n]);
-                carry_out(out, &socket, &session, &notify);
+                carry_out(out, &transport, &session, &notify);
             }
             Err(e) if is_transient_udp_error(e.kind()) => continue,
             Err(e) => return Err(TunnelError::Io(format!("UDP receive failed: {e}"))),
@@ -154,12 +189,16 @@ fn lock(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Sends datagrams, writes packets to the adapter and passes events on.
-fn carry_out(out: Output, socket: &UdpSocket, session: &Arc<wintun::Session>, notify: &Notify) {
-    for (dst, bytes) in out.to_network {
-        if let Err(e) = socket.send_to(&bytes, dst) {
-            notify(Notice::Warning(format!("send to {dst} failed: {e}")));
-        }
+/// Sends datagrams (UDP or relay), writes packets to the adapter and
+/// passes events on.
+fn carry_out(
+    mut out: Output,
+    transport: &Transport,
+    session: &Arc<wintun::Session>,
+    notify: &Notify,
+) {
+    for warning in transport.send(&mut out) {
+        notify(Notice::Warning(warning));
     }
     for packet in out.to_tunnel {
         let Ok(len) = u16::try_from(packet.len()) else {
