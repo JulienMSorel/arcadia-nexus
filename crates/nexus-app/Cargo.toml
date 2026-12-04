@@ -6,16 +6,35 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+build = "build.rs"
 
 # Licences: sys-locale MIT/Apache-2.0, toml/serde/serde_json MIT/Apache-2.0;
-# the network stack comes with nexus-net (see its Cargo.toml).
+# eframe/egui MIT OR Apache-2.0 (glow backend: glow MIT/Apache-2.0/Zlib,
+# glutin Apache-2.0, winit Apache-2.0; egui's default fonts are Ubuntu-Light
+# under the Ubuntu Font Licence 1.0, Hack under MIT/Bitstream Vera, Noto
+# Emoji and emoji-icon-font under SIL OFL 1.1), tray-icon and muda
+# MIT OR Apache-2.0, windows-service MIT OR Apache-2.0, windows-sys
+# MIT OR Apache-2.0. The network stack comes with nexus-net (see its
+# Cargo.toml).
 [dependencies]
 nexus-core.workspace = true
 nexus-net = { path = "../nexus-net" }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sys-locale = "0.3"
 toml = "1.0.7"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tempfile = "3"

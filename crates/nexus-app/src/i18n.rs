@@ -1,5 +1,6 @@
-//! Console texts of the app, from the shared `i18n/*.json` files (keys
-//! `agent.*`), embedded at build time like the coordinator's.
+//! Texts of the app, from the shared `i18n/*.json` files, embedded at build
+//! time like the coordinator's: console (`agent.*`, `service.*`) and window
+//! (`app.*`, `nav.*`, `settings.*`, `theme.*`, `devices.*`, `tray.*`).
 
 use std::collections::BTreeMap;
 
@@ -13,6 +14,14 @@ pub enum Lang {
 }
 
 impl Lang {
+    /// The config value (`language = "en"`).
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::En => "en",
+            Lang::Es => "es",
+        }
+    }
+
     /// `en`, `es`, or a locale such as `es-MX` / `en_US.UTF-8`.
     pub fn parse(text: &str) -> Option<Lang> {
         let lower = text.trim().to_ascii_lowercase();
@@ -26,8 +35,21 @@ impl Lang {
 
 /// The language to use: `--lang`, else `ARCADIA_NEXUS_LANG`, else the
 /// system locale, else English.
+#[cfg(test)]
 pub fn pick(flag: Option<Lang>, env: Option<&str>, locale: Option<&str>) -> Lang {
+    pick_with_config(flag, env, "", locale)
+}
+
+/// Like [`pick`], with the `language` of `config.toml` (empty = follow the
+/// system) between the environment variable and the system locale.
+pub fn pick_with_config(
+    flag: Option<Lang>,
+    env: Option<&str>,
+    config: &str,
+    locale: Option<&str>,
+) -> Lang {
     flag.or_else(|| env.and_then(Lang::parse))
+        .or_else(|| Lang::parse(config))
         .or_else(|| locale.and_then(Lang::parse))
         .unwrap_or(Lang::En)
 }
@@ -75,31 +97,52 @@ impl Texts {
 pub(crate) mod tests {
     use super::*;
 
-    fn agent_keys(m: &BTreeMap<String, String>) -> Vec<String> {
+    /// Key prefixes this app owns in the shared i18n files.
+    const PREFIXES: [&str; 8] = [
+        "agent.",
+        "app.",
+        "nav.",
+        "settings.",
+        "theme.",
+        "devices.",
+        "tray.",
+        "service.",
+    ];
+
+    fn app_keys(m: &BTreeMap<String, String>) -> Vec<String> {
         m.keys()
-            .filter(|k| k.starts_with("agent."))
+            .filter(|k| PREFIXES.iter().any(|p| k.starts_with(p)))
             .cloned()
             .collect()
     }
 
-    /// Every `agent.*` key the code uses, collected from the sources, so a
-    /// typo in a key is caught here and not by Greg.
+    /// Every key of this app the code uses, collected from the sources, so
+    /// a typo in a key is caught here and not by Greg.
     pub(crate) fn used_keys() -> Vec<String> {
         let sources = [
             include_str!("main.rs"),
             include_str!("cli.rs"),
             include_str!("console.rs"),
             include_str!("store.rs"),
+            include_str!("theme.rs"),
+            include_str!("view.rs"),
+            include_str!("service.rs"),
+            include_str!("gui/mod.rs"),
+            include_str!("gui/screens.rs"),
+            include_str!("tray.rs"),
         ];
         let mut keys = Vec::new();
         for source in sources {
             for part in source.split('"').skip(1).step_by(2) {
-                let is_key = part.starts_with("agent.")
-                    && part.len() > 6
+                let is_key = PREFIXES
+                    .iter()
+                    .any(|p| part.starts_with(p) && part.len() > p.len())
                     && part
                         .chars()
                         .all(|c| c.is_ascii_lowercase() || c == '.' || c == '_');
-                if is_key && !part.ends_with('.') {
+                // File names such as "agent.log" look like keys.
+                let is_file = [".log", ".json", ".toml"].iter().any(|e| part.ends_with(e));
+                if is_key && !is_file && !part.ends_with('.') {
                     keys.push(part.to_string());
                 }
             }
@@ -114,12 +157,12 @@ pub(crate) mod tests {
         let (en, es) = (load(EN), load(ES));
         assert!(!en.is_empty() && !es.is_empty(), "i18n files must parse");
         assert_eq!(
-            agent_keys(&en),
-            agent_keys(&es),
-            "agent.* keys differ between en and es"
+            app_keys(&en),
+            app_keys(&es),
+            "keys differ between en and es"
         );
         let used = used_keys();
-        assert!(used.len() > 50, "found only {} keys", used.len());
+        assert!(used.len() > 150, "found only {} keys", used.len());
         for key in used {
             assert!(en.contains_key(&key), "en.json misses {key}");
         }
@@ -137,7 +180,7 @@ pub(crate) mod tests {
             v.sort();
             v
         };
-        for key in agent_keys(&en) {
+        for key in app_keys(&en) {
             assert_eq!(holes(&en[&key]), holes(&es[&key]), "placeholders of {key}");
         }
     }
@@ -151,6 +194,13 @@ pub(crate) mod tests {
         assert_eq!(pick(None, Some("es"), Some("en-US")), Lang::Es);
         assert_eq!(pick(None, None, Some("es-419")), Lang::Es);
         assert_eq!(pick(None, Some("xx"), Some("de-DE")), Lang::En);
+        // The config's language sits between the variable and the locale.
+        assert_eq!(pick_with_config(None, None, "es", Some("en-US")), Lang::Es);
+        assert_eq!(pick_with_config(None, Some("en"), "es", None), Lang::En);
+        assert_eq!(pick_with_config(Some(Lang::En), None, "es", None), Lang::En);
+        assert_eq!(pick_with_config(None, None, "", Some("es-CL")), Lang::Es);
+        assert_eq!(Lang::Es.code(), "es");
+        assert_eq!(Lang::parse(Lang::En.code()), Some(Lang::En));
     }
 
     #[test]
