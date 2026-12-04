@@ -33,14 +33,26 @@ Read this before starting any work, and update it when you finish one.
     --ports 25565`. The new `devices` command lists the ids.
   - Schema v2 migrates old global guest ports onto every owner device that
     exists at upgrade time.
-- Known duplication, to remove in P1-04 (running): `nexus-net` still has its
-  own `keys.rs`. It also uses different versions of `toml` and `base64`
-  than `nexus-core`.
+- **P1-04 merged** (PR #8, 2026-12-04): `ArcadiaNexus.exe` is now a headless
+  agent.
+  - Commands `join`, `run` and `status`.
+  - It syncs peers every 15 s and reports its endpoint (`--advertise` for the
+    PC that hosts the coordinator).
+  - The coordinator certificate is pinned by its fingerprint.
+  - Its data is in `%ProgramData%\Arcadia Nexus\Agent`; `device.toml` holds
+    the private key and is locked with icacls.
+  - The duplicate key and config types are gone: `nexus-net` uses
+    `nexus-core` and `nexus_core::proto`.
+  - **Untested:** the real adapter, and the laptop on a phone hotspot
+    reaching the PC (ONBOARDING 6.2). This needs router forwards for
+    8443/TCP and 41641/UDP. If the home line is behind carrier NAT, it
+    cannot work before the relay (P1-05).
 - Next:
-  - Greg runs the P1-03 LAN ping test (ONBOARDING 6.1).
-  - P1-04 (agent loop) is finishing.
-  - Then P1-05 (relay) and P1-06 (DuckDNS and port check), both on
-    `nexus-coord`, so one after the other.
+  - Greg runs the P1-03 LAN ping test (ONBOARDING 6.1) and the P1-04
+    hotspot test (ONBOARDING 6.2).
+  - Then P1-05 (relay) and P1-06 (DuckDNS and port check). Both change
+    `nexus-coord`, so they run one after the other, and P1-07 (app
+    shell) can run alongside them.
 
 ## 2. Decisions (grill, 2026-12-04)
 
