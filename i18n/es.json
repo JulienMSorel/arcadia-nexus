@@ -1,0 +1,13 @@
+{
+  "app.title": "Arcadia Nexus",
+  "nav.devices": "Equipos",
+  "nav.minecraft": "Minecraft",
+  "nav.files": "Archivos",
+  "nav.screen": "Pantalla remota",
+  "nav.invites": "Invitaciones",
+  "nav.settings": "Ajustes",
+  "settings.theme": "Tema",
+  "theme.arcane": "Oro arcano",
+  "theme.graphite": "Grafito",
+  "theme.light": "Claro"
+}
