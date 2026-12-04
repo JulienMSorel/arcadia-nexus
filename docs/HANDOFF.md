@@ -10,7 +10,7 @@ Read this before starting any work, and update it when you finish one.
   `scripts/Build-Nexus.cmd`) and a Cargo workspace with seven placeholder
   crates. Only `nexus-core::vip` has real logic (virtual IP allocation).
 - **Built and tested on Greg's laptop** (2026-12-04, commit `446e202`):
-  `Check-Setup.ps1` all OK except `gh auth login` (pending), and
+  `Check-Setup.ps1` all OK (GitHub CLI logged in), and
   `Build-Nexus.cmd -Ref claude/phase-0-coordinator` passed fmt, clippy,
   test and release build, and deployed both exe files. The PC has not
   been set up yet.
