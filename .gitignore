@@ -1,0 +1,9 @@
+/target/
+**/target/
+/.worktrees/
+*.log
+# Local secrets and machine data: never commit
+*.key
+*.token
+/local/
+.env
