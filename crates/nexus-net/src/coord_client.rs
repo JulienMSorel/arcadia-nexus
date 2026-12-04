@@ -6,10 +6,9 @@
 //! the client accepts exactly the certificate whose SHA-256 fingerprint the
 //! invite gave, and nothing else.
 //!
-//! The JSON structs here are the client's own view of the API: they read
-//! only the fields the agent needs and ignore the rest, so the coordinator
-//! may add fields without breaking older agents. They are to be unified
-//! with the shared `nexus_core::proto` types later.
+//! Requests and answers are the shared `nexus_core::proto` types. serde
+//! ignores fields it does not know, so the coordinator may add fields
+//! without breaking older agents.
 //!
 //! The device secret (bearer token) and the invite are sent only in
 //! request bodies and headers, never logged, and redacted in `Debug`.
@@ -22,6 +21,7 @@ use std::time::Duration;
 
 use nexus_core::device::DeviceId;
 use nexus_core::identity::PublicKey;
+use nexus_core::proto::{self, ErrorCode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -61,54 +61,22 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// `POST /v1/register` body.
-#[derive(Serialize)]
-struct RegisterRequest<'a> {
-    invite: &'a str,
-    public_key: String,
-    name: &'a str,
-}
-
-/// Answer to `POST /v1/register` (fields the agent relies on).
-#[derive(Debug, Clone, Deserialize)]
+/// What the agent keeps from `POST /v1/register`.
+#[derive(Debug, Clone)]
 pub struct Registration {
     pub device_id: DeviceId,
     pub virtual_ip: Ipv4Addr,
     pub secret: Secret,
 }
 
-/// One device in `GET /v1/peers` (fields the agent relies on). The public
-/// key and endpoint stay text here; the agent checks them.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ApiPeer {
-    pub device_id: DeviceId,
-    pub name: String,
-    pub public_key: String,
-    pub virtual_ip: Ipv4Addr,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-}
-
-/// Answer to `GET /v1/peers`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PeersAnswer {
-    pub peers: Vec<ApiPeer>,
-}
-
-#[derive(Serialize)]
-struct EndpointRequest {
-    endpoint: String,
-}
-
-/// Answer to `GET /v1/whoami`: the caller's address as the server sees it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct WhoAmI {
-    pub address: SocketAddr,
-}
-
-#[derive(Deserialize)]
-struct ErrorBody {
-    error: String,
+impl From<proto::RegisterResponse> for Registration {
+    fn from(r: proto::RegisterResponse) -> Self {
+        Registration {
+            device_id: r.device_id,
+            virtual_ip: r.virtual_ip,
+            secret: Secret(r.secret),
+        }
+    }
 }
 
 // -------------------------------------------------------------------- errors
@@ -132,16 +100,16 @@ pub enum CoordError {
     Io(String),
     /// The coordinator refused the call: HTTP status and its error code
     /// (`invite_used`, `unauthorized`, ...).
-    Refused { status: u16, code: String },
+    Refused { status: u16, code: ErrorCode },
     /// The answer was not what the API promises.
     BadResponse(String),
 }
 
 impl CoordError {
     /// The coordinator's error code, if it refused the call.
-    pub fn code(&self) -> Option<&str> {
+    pub fn code(&self) -> Option<ErrorCode> {
         match self {
-            CoordError::Refused { code, .. } => Some(code),
+            CoordError::Refused { code, .. } => Some(*code),
             _ => None,
         }
     }
@@ -347,10 +315,10 @@ fn decode_chunked(mut data: &[u8]) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Reads the API's error code out of an error body (`{"error": "..."}`).
-fn error_code(body: &[u8]) -> String {
-    serde_json::from_slice::<ErrorBody>(body)
+fn error_code(body: &[u8]) -> ErrorCode {
+    serde_json::from_slice::<proto::ErrorResponse>(body)
         .map(|e| e.error)
-        .unwrap_or_else(|_| "unknown".to_string())
+        .unwrap_or(ErrorCode::Unknown)
 }
 
 // -------------------------------------------------------------------- client
@@ -410,32 +378,37 @@ impl CoordClient {
         public_key: &PublicKey,
         name: &str,
     ) -> Result<Registration, CoordError> {
-        let body = RegisterRequest {
-            invite: invite.expose(),
-            public_key: public_key.to_base64(),
-            name,
-        };
-        self.call_json("POST", "/v1/register", None, Some(&body))
+        let body = proto::RegisterRequest::new(invite.expose(), *public_key, name);
+        self.call_json::<proto::RegisterResponse, _>(
+            "POST",
+            proto::path::REGISTER,
+            None,
+            Some(&body),
+        )
+        .map(Registration::from)
     }
 
     /// The devices this device may see.
-    pub fn peers(&self, secret: &Secret) -> Result<PeersAnswer, CoordError> {
-        self.call_json::<PeersAnswer, ()>("GET", "/v1/peers", Some(secret), None)
+    pub fn peers(&self, secret: &Secret) -> Result<proto::PeersResponse, CoordError> {
+        self.call_json::<_, ()>("GET", proto::path::PEERS, Some(secret), None)
     }
 
     /// Reports where this device's WireGuard listens (`ip:port`).
     pub fn set_endpoint(&self, secret: &Secret, endpoint: SocketAddr) -> Result<(), CoordError> {
-        let body = EndpointRequest {
-            endpoint: endpoint.to_string(),
-        };
+        let body = proto::EndpointRequest::new(endpoint);
         let json = serde_json::to_vec(&body).map_err(|e| CoordError::BadResponse(e.to_string()))?;
-        self.call("PUT", "/v1/endpoint", Some(secret), Some(&json))
+        self.call("PUT", proto::path::ENDPOINT, Some(secret), Some(&json))
             .map(|_| ())
     }
 
     /// This device's address as the coordinator sees it.
-    pub fn whoami(&self, secret: &Secret) -> Result<WhoAmI, CoordError> {
-        self.call_json::<WhoAmI, ()>("GET", "/v1/whoami", Some(secret), None)
+    pub fn whoami(&self, secret: &Secret) -> Result<proto::WhoAmIResponse, CoordError> {
+        self.call_json::<_, ()>("GET", proto::path::WHOAMI, Some(secret), None)
+    }
+
+    /// `GET /v1/info`: is a coordinator answering, and which one?
+    pub fn info(&self) -> Result<proto::InfoResponse, CoordError> {
+        self.call_json::<_, ()>("GET", proto::path::INFO, None, None)
     }
 
     fn call_json<T: serde::de::DeserializeOwned, B: Serialize>(
@@ -736,10 +709,12 @@ mod tests {
     fn secrets_never_print() {
         let s = Secret::new("do-not-show");
         assert_eq!(format!("{s:?}"), "Secret(<redacted>)");
-        let reg: Registration = serde_json::from_str(
-            r#"{"device_id":3,"virtual_ip":"100.64.0.3","role":"owner","ports":[],"secret":"do-not-show"}"#,
+        let answer: proto::RegisterResponse = serde_json::from_str(
+            r#"{"device_id":3,"virtual_ip":"100.64.0.3","role":{"kind":"owner"},
+                "secret":"do-not-show","new_field":1}"#,
         )
         .unwrap();
+        let reg = Registration::from(answer);
         assert!(!format!("{reg:?}").contains("do-not-show"));
         assert_eq!(reg.secret.expose(), "do-not-show");
         assert_eq!(reg.device_id, DeviceId(3));
@@ -777,8 +752,9 @@ mod tests {
         assert_eq!(parse_response(raw, false), Ok(None));
         let r = parse_response(raw, true).unwrap().unwrap();
         assert_eq!(r.status, 403);
-        assert_eq!(error_code(&r.body), "invite_used");
-        assert_eq!(error_code(b"<html>"), "unknown");
+        assert_eq!(error_code(&r.body), ErrorCode::InviteUsed);
+        assert_eq!(error_code(br#"{"error":"brand_new"}"#), ErrorCode::Unknown);
+        assert_eq!(error_code(b"<html>"), ErrorCode::Unknown);
     }
 
     #[test]
@@ -791,28 +767,34 @@ mod tests {
 
     #[test]
     fn peers_tolerate_unknown_and_missing_fields() {
-        let json = r#"{
-            "me": {"device_id": 1},
+        let k = |n: u8| PublicKey::from_bytes([n; 32]).to_base64();
+        let json = format!(
+            r#"{{
+            "me": {{"device_id": 1, "name": "PC", "public_key": "{}", "virtual_ip": "100.64.0.1",
+                   "role": {{"kind": "owner"}}}},
             "peers": [
-                {"device_id": 2, "name": "Laptop", "public_key": "k", "virtual_ip": "100.64.0.2",
-                 "role": "owner", "ports": [], "endpoint": "203.0.113.7:41641",
-                 "endpoint_updated": 5, "something_new": {"x": 1}},
-                {"device_id": 3, "name": "Phone", "public_key": "k2", "virtual_ip": "100.64.0.3",
-                 "endpoint": null},
-                {"device_id": 4, "name": "Old", "public_key": "k3", "virtual_ip": "100.64.0.4"}
+                {{"device_id": 2, "name": "Laptop", "public_key": "{}", "virtual_ip": "100.64.0.2",
+                 "role": {{"kind": "owner"}}, "reach": {{"kind": "all"}},
+                 "endpoint": "203.0.113.7:41641", "endpoint_updated": 5,
+                 "something_new": {{"x": 1}}}},
+                {{"device_id": 3, "name": "Phone", "public_key": "{}", "virtual_ip": "100.64.0.3",
+                 "role": {{"kind": "owner"}}, "reach": {{"kind": "all"}}, "endpoint": null}}
             ],
             "extra": true
-        }"#;
-        let answer: PeersAnswer = serde_json::from_str(json).unwrap();
-        assert_eq!(answer.peers.len(), 3);
-        assert_eq!(
-            answer.peers[0].endpoint.as_deref(),
-            Some("203.0.113.7:41641")
+        }}"#,
+            k(1),
+            k(2),
+            k(3)
         );
-        assert_eq!(answer.peers[1].endpoint, None);
-        assert_eq!(answer.peers[2].endpoint, None);
-        let who: WhoAmI =
-            serde_json::from_str(r#"{"device_id":2,"address":"203.0.113.7:50123"}"#).unwrap();
+        let answer: proto::PeersResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(answer.peers.len(), 2);
+        assert_eq!(
+            answer.peers[0].device.endpoint,
+            Some("203.0.113.7:41641".parse().unwrap())
+        );
+        assert_eq!(answer.peers[1].device.endpoint, None);
+        let who: proto::WhoAmIResponse =
+            serde_json::from_str(r#"{"device_id":2,"address":"203.0.113.7:50123","x":0}"#).unwrap();
         assert_eq!(who.address, "203.0.113.7:50123".parse().unwrap());
     }
 
@@ -820,9 +802,9 @@ mod tests {
     fn refused_calls_keep_their_code() {
         let e = CoordError::Refused {
             status: 403,
-            code: "invite_used".into(),
+            code: ErrorCode::InviteUsed,
         };
-        assert_eq!(e.code(), Some("invite_used"));
+        assert_eq!(e.code(), Some(ErrorCode::InviteUsed));
         assert!(e.to_string().contains("invite_used"));
         assert_eq!(CoordError::WrongCertificate.code(), None);
     }

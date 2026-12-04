@@ -19,9 +19,10 @@ use std::time::{Duration, Instant};
 use nexus_core::config::Config;
 use nexus_core::device::DeviceId;
 use nexus_core::identity::{PrivateKey, PublicKey};
+use nexus_core::proto;
 use serde::{Deserialize, Serialize};
 
-use crate::coord_client::{split_host_port, ApiPeer, CoordClient, CoordError, Secret};
+use crate::coord_client::{split_host_port, CoordClient, CoordError, Secret};
 use crate::engine::{Engine, Output, PeerSpec};
 use crate::peer_sync::{diff, PeerChange};
 
@@ -119,37 +120,29 @@ pub fn usable_endpoint(addr: SocketAddr) -> Option<SocketAddr> {
 /// be valid, virtual IPs in the Nexus range, this device and repeated keys
 /// or addresses are left out (the first one wins); endpoints the IPv4
 /// socket cannot use count as unknown.
-pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[ApiPeer]) -> Desired {
+pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[proto::Peer]) -> Desired {
     let mut desired = Desired::default();
     let mut keys = HashSet::new();
     let mut addresses = HashSet::new();
-    for p in peers {
-        let Ok(public_key) = PublicKey::from_base64(&p.public_key) else {
-            desired.skipped += 1;
-            continue;
-        };
-        let ok = public_key != *own_key
+    for p in peers.iter().map(|p| &p.device) {
+        let ok = p.public_key != *own_key
+            && p.public_key.to_bytes() != [0; 32]
             && p.virtual_ip != own_ip
             && nexus_core::vip::is_device_ip(p.virtual_ip)
-            && !keys.contains(&public_key)
+            && !keys.contains(&p.public_key)
             && !addresses.contains(&p.virtual_ip);
         if !ok {
             desired.skipped += 1;
             continue;
         }
-        keys.insert(public_key);
+        keys.insert(p.public_key);
         addresses.insert(p.virtual_ip);
-        let endpoint = p
-            .endpoint
-            .as_deref()
-            .and_then(|e| e.trim().parse::<SocketAddr>().ok())
-            .and_then(usable_endpoint);
         desired.peers.push(KnownPeer {
             device_id: p.device_id,
             name: p.name.clone(),
-            public_key,
+            public_key: p.public_key,
             virtual_ip: p.virtual_ip,
-            endpoint,
+            endpoint: p.endpoint.and_then(usable_endpoint),
         });
     }
     desired
@@ -512,13 +505,18 @@ mod tests {
         PrivateKey::from_bytes([n; 32]).public_key()
     }
 
-    fn api(n: u8, endpoint: Option<&str>) -> ApiPeer {
-        ApiPeer {
-            device_id: DeviceId(u64::from(n)),
-            name: format!("Device {n}"),
-            public_key: key(n).to_base64(),
-            virtual_ip: Ipv4Addr::new(100, 64, 0, n),
-            endpoint: endpoint.map(String::from),
+    fn api(n: u8, endpoint: Option<&str>) -> proto::Peer {
+        proto::Peer {
+            device: proto::DeviceRecord {
+                device_id: DeviceId(u64::from(n)),
+                name: format!("Device {n}"),
+                public_key: key(n),
+                virtual_ip: Ipv4Addr::new(100, 64, 0, n),
+                role: nexus_core::device::Role::Owner,
+                endpoint: endpoint.map(|e| e.parse().unwrap()),
+                endpoint_updated: None,
+            },
+            reach: proto::Reach::All,
         }
     }
 
@@ -526,20 +524,20 @@ mod tests {
 
     #[test]
     fn desired_peers_checks_the_coordinators_list() {
-        let mut bad_key = api(5, None);
-        bad_key.public_key = "nope".into();
+        let mut zero_key = api(5, None);
+        zero_key.device.public_key = PublicKey::from_bytes([0; 32]);
         let mut outside = api(6, None);
-        outside.virtual_ip = Ipv4Addr::new(192, 168, 1, 6);
+        outside.device.virtual_ip = Ipv4Addr::new(192, 168, 1, 6);
         let mut same_ip = api(7, None);
-        same_ip.virtual_ip = Ipv4Addr::new(100, 64, 0, 2);
+        same_ip.device.virtual_ip = Ipv4Addr::new(100, 64, 0, 2);
         let list = vec![
             api(1, Some("203.0.113.1:41641")), // this device
             api(2, Some("203.0.113.2:41641")),
             api(2, Some("203.0.113.9:41641")), // repeated key
             same_ip,
-            api(3, Some("not an endpoint")),
+            api(3, Some("0.0.0.0:41641")),
             api(4, Some("[2001:db8::4]:41641")),
-            bad_key,
+            zero_key,
             outside,
         ];
         let d = desired_peers(&key(1), ME, &list);
@@ -551,7 +549,7 @@ mod tests {
             d.peers[0].endpoint,
             Some("203.0.113.2:41641".parse().unwrap())
         );
-        assert_eq!(d.peers[1].endpoint, None, "unparsable endpoint = unknown");
+        assert_eq!(d.peers[1].endpoint, None, "unusable endpoint = unknown");
         assert_eq!(d.peers[2].endpoint, None, "IPv6 endpoint = unknown");
         assert!(d
             .specs()
