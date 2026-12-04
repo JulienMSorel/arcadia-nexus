@@ -24,6 +24,9 @@ notes from there unless Greg asks.
   and a DuckDNS name; the binary must also run unchanged on a VPS later.
 - Public repo, `MIT OR Apache-2.0`. Only add dependencies with licences
   compatible with both (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode).
+  Exception: fonts under SIL OFL 1.1 may be bundled as assets, each with
+  its licence file next to it (Greg, 2026-12-04; the five theme fonts in
+  `crates/nexus-app/assets/fonts/`). No other font licences.
 
 ## Rules
 

@@ -47,12 +47,27 @@ Read this before starting any work, and update it when you finish one.
     reaching the PC (ONBOARDING 6.2). This needs router forwards for
     8443/TCP and 41641/UDP. If the home line is behind carrier NAT, it
     cannot work before the relay (P1-05).
+- **P1-05 merged** (PR #10): a relay inside `ArcadiaNexusCoord.exe`, on
+  TLS 8443, so the router still needs only two forwarded ports.
+  - It uses an HTTP/1.1 upgrade on `/v1/relay`, then binary frames.
+  - It forwards only already-encrypted WireGuard datagrams, and only
+    between devices where `may_see` holds both ways.
+  - Agents try direct first, move to the relay after 12 s, and probe
+    direct every 60 s.
+  - **Untested:** two real devices on two outside networks
+    (ONBOARDING 6.3).
+- **P1-07 merged** (PR #11): the window (eframe/egui), three themes with a
+  contrast test, five bundled OFL fonts (egui's default fonts are off),
+  the tray icon, and `service install|uninstall|start|stop`.
+  - The agent writes `status.json` for the window.
+  - Theme and language are saved per user in `%APPDATA%`.
+  - **Untested:** the service as admin, the tray icon, and the window with a
+    live agent (ONBOARDING 6.4). Latency is not measured yet.
 - Next:
-  - Greg runs the P1-03 LAN ping test (ONBOARDING 6.1) and the P1-04
-    hotspot test (ONBOARDING 6.2).
-  - Then P1-05 (relay) and P1-06 (DuckDNS and port check). Both change
-    `nexus-coord`, so they run one after the other, and P1-07 (app
-    shell) can run alongside them.
+  - Greg runs the manual tests: 6.1 (LAN ping), 6.2 (hotspot), 6.3
+    (relay) and 6.4 (window, tray, service).
+  - P1-06 (DuckDNS updater and outside port check) is the last phase 1
+    task. It also fills the status band in the window.
 
 ## 2. Decisions (grill, 2026-12-04)
 
