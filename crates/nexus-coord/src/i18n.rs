@@ -16,7 +16,21 @@ pub const KEYS: &[&str] = &[
     "coord.serve.listening",
     "coord.invite.created_owner",
     "coord.invite.created_guest",
-    "coord.invite.ports",
+    "coord.invite.access_title",
+    "coord.invite.access_entry",
+    "coord.invite.unknown_device",
+    "coord.invite.not_owner",
+    "coord.devices.none",
+    "coord.devices.col_id",
+    "coord.devices.col_name",
+    "coord.devices.col_ip",
+    "coord.devices.col_role",
+    "coord.devices.col_access",
+    "coord.devices.owner",
+    "coord.devices.guest",
+    "coord.devices.access_all",
+    "coord.devices.access_none",
+    "coord.devices.access_entry",
     "coord.error",
     "coord.cli.unknown_command",
     "coord.cli.unknown_flag",
@@ -27,7 +41,10 @@ pub const KEYS: &[&str] = &[
     "coord.cli.bad_role",
     "coord.cli.bad_ports",
     "coord.cli.missing_role",
-    "coord.cli.guest_needs_ports",
+    "coord.cli.bad_device",
+    "coord.cli.guest_needs_device",
+    "coord.cli.device_needs_ports",
+    "coord.cli.ports_need_device",
     "coord.cli.owner_no_ports",
 ];
 
@@ -120,6 +137,9 @@ mod tests {
             coord(&es),
             "coord.* keys differ between en and es"
         );
+        for key in coord(&en) {
+            assert!(KEYS.contains(&key.as_str()), "{key} is not used any more");
+        }
     }
 
     #[test]

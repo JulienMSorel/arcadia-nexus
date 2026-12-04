@@ -2,15 +2,25 @@
 //!
 //! ```text
 //! ArcadiaNexusCoord.exe serve  [--listen 0.0.0.0:8443 | --port 8443] [--data-dir DIR] [--lang en|es]
-//! ArcadiaNexusCoord.exe invite --role owner|guest [--ports 25565,...] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe invite --role owner [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe invite --role guest --device ID --ports 25565[,25566] [--device ID --ports ...] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe devices [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe fingerprint [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe help | version
 //! ```
+//!
+//! A guest invite names each owner device with `--device` and the ports the
+//! guest may reach on it with the `--ports` right after it; repeat the pair
+//! for more owner devices. Whether the ids exist and are owner devices is
+//! checked against the database when the invite is created.
 
+use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use crate::api::{self, Role};
+use nexus_core::device::{DeviceId, Role};
+
+use crate::api;
 use crate::i18n::Lang;
 
 /// Default TCP port of the API.
@@ -35,10 +45,15 @@ pub enum Command {
         common: Common,
         listen: SocketAddr,
     },
+    /// A one-time invite; for a guest, `role` holds its ports per owner
+    /// device.
     Invite {
         common: Common,
         role: Role,
-        ports: Vec<u16>,
+    },
+    /// Lists the registered devices (id, name, virtual IP, role, access).
+    Devices {
+        common: Common,
     },
     Fingerprint {
         common: Common,
@@ -62,6 +77,20 @@ fn err(key: &'static str, value: impl Into<String>) -> CliError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoleKind {
+    Owner,
+    Guest,
+}
+
+fn parse_role(text: &str) -> Option<RoleKind> {
+    match text {
+        "owner" => Some(RoleKind::Owner),
+        "guest" => Some(RoleKind::Guest),
+        _ => None,
+    }
+}
+
 /// Parses the arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Command, CliError> {
     let Some((cmd, rest)) = args.split_first() else {
@@ -71,15 +100,16 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     match cmd {
         "help" | "--help" | "-h" | "/?" => return Ok(Command::Help),
         "version" | "--version" | "-V" => return Ok(Command::Version),
-        "serve" | "invite" | "fingerprint" => {}
+        "serve" | "invite" | "devices" | "fingerprint" => {}
         other => return Err(err("coord.cli.unknown_command", other)),
     }
 
     let mut common = Common::default();
     let mut listen: Option<SocketAddr> = None;
     let mut port: Option<u16> = None;
-    let mut role: Option<Role> = None;
-    let mut ports: Option<Vec<u16>> = None;
+    let mut role: Option<RoleKind> = None;
+    // `--device` / `--ports` pairs, in order.
+    let mut access: Vec<(DeviceId, Option<BTreeSet<u16>>)> = Vec::new();
 
     let mut i = 0;
     while i < rest.len() {
@@ -90,7 +120,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         };
         let allowed: &[&str] = match cmd {
             "serve" => &["--data-dir", "--lang", "--listen", "--port"],
-            "invite" => &["--data-dir", "--lang", "--role", "--ports"],
+            "invite" => &["--data-dir", "--lang", "--role", "--device", "--ports"],
             _ => &["--data-dir", "--lang"],
         };
         if !allowed.contains(&flag) {
@@ -126,12 +156,26 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 )
             }
             "--role" => {
-                role = Some(Role::parse(&value).ok_or_else(|| err("coord.cli.bad_role", value))?)
+                role = Some(parse_role(&value).ok_or_else(|| err("coord.cli.bad_role", value))?)
+            }
+            "--device" => {
+                if let Some((prev, None)) = access.last() {
+                    return Err(err("coord.cli.device_needs_ports", prev.to_string()));
+                }
+                let id: u64 = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| err("coord.cli.bad_device", &value))?;
+                access.push((DeviceId(id), None));
             }
             "--ports" => {
-                ports = Some(
-                    api::parse_ports(&value).ok_or_else(|| err("coord.cli.bad_ports", value))?,
-                )
+                let ports = api::parse_ports(&value)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| err("coord.cli.bad_ports", &value))?;
+                match access.last_mut() {
+                    Some((_, slot @ None)) => *slot = Some(ports),
+                    _ => return Err(err("coord.cli.ports_need_device", value)),
+                }
             }
             _ => unreachable!("flag checked against the allowed list"),
         }
@@ -146,20 +190,38 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
             Ok(Command::Serve { common, listen })
         }
         "invite" => {
-            let role = role.ok_or_else(|| err("coord.cli.missing_role", ""))?;
-            let ports = ports.unwrap_or_default();
-            match role {
-                Role::Guest if ports.is_empty() => Err(err("coord.cli.guest_needs_ports", "")),
-                Role::Owner if !ports.is_empty() => Err(err("coord.cli.owner_no_ports", "")),
-                _ => Ok(Command::Invite {
-                    common,
-                    role,
-                    ports,
-                }),
-            }
+            let role = match role.ok_or_else(|| err("coord.cli.missing_role", ""))? {
+                RoleKind::Owner if !access.is_empty() => {
+                    return Err(err("coord.cli.owner_no_ports", ""))
+                }
+                RoleKind::Owner => Role::Owner,
+                RoleKind::Guest => guest_role(access)?,
+            };
+            Ok(Command::Invite { common, role })
         }
+        "devices" => Ok(Command::Devices { common }),
         _ => Ok(Command::Fingerprint { common }),
     }
+}
+
+/// The guest role from the `--device` / `--ports` pairs. The same device
+/// twice merges its ports.
+fn guest_role(access: Vec<(DeviceId, Option<BTreeSet<u16>>)>) -> Result<Role, CliError> {
+    if access.is_empty() {
+        return Err(err("coord.cli.guest_needs_device", ""));
+    }
+    let mut pairs = Vec::with_capacity(access.len());
+    for (device, ports) in access {
+        let ports = ports.ok_or_else(|| err("coord.cli.device_needs_ports", device.to_string()))?;
+        pairs.push((device, ports));
+    }
+    let role = Role::guest(pairs);
+    if let Role::Guest { access } = &role {
+        if let Some(ports) = access.values().find(|p| p.len() > api::MAX_GUEST_PORTS) {
+            return Err(err("coord.cli.bad_ports", api::ports_to_text(ports)));
+        }
+    }
+    Ok(role)
 }
 
 /// The `--lang` value anywhere in `args`, so even a parse error can be
@@ -198,6 +260,13 @@ mod tests {
         s.split_whitespace().map(String::from).collect()
     }
 
+    fn role_of(s: &str) -> Role {
+        match parse(&args(s)).unwrap() {
+            Command::Invite { role, .. } => role,
+            other => panic!("not an invite: {other:?}"),
+        }
+    }
+
     #[test]
     fn serve_defaults_and_overrides() {
         assert_eq!(
@@ -223,35 +292,87 @@ mod tests {
     }
 
     #[test]
-    fn invites_check_role_and_ports() {
+    fn owner_invites_take_no_ports() {
         assert_eq!(
             parse(&args("invite --role owner")).unwrap(),
             Command::Invite {
                 common: Common::default(),
                 role: Role::Owner,
-                ports: vec![]
-            }
-        );
-        assert_eq!(
-            parse(&args("invite --role guest --ports 25565,25566")).unwrap(),
-            Command::Invite {
-                common: Common::default(),
-                role: Role::Guest,
-                ports: vec![25565, 25566]
             }
         );
         let key = |s: &str| parse(&args(s)).unwrap_err().key;
-        assert_eq!(key("invite"), "coord.cli.missing_role");
-        assert_eq!(key("invite --role guest"), "coord.cli.guest_needs_ports");
         assert_eq!(
             key("invite --role owner --ports 80"),
+            "coord.cli.ports_need_device"
+        );
+        assert_eq!(
+            key("invite --role owner --device 1 --ports 80"),
             "coord.cli.owner_no_ports"
         );
+    }
+
+    #[test]
+    fn guest_invites_name_ports_per_owner_device() {
+        assert_eq!(
+            role_of("invite --role guest --device 1 --ports 25565,25566"),
+            Role::guest([(DeviceId(1), [25565, 25566])])
+        );
+        assert_eq!(
+            role_of("invite --device=1 --ports=25565 --role guest --device 2 --ports 8080"),
+            Role::guest([(DeviceId(1), vec![25565]), (DeviceId(2), vec![8080])])
+        );
+        // The same device twice merges.
+        assert_eq!(
+            role_of("invite --role guest --device 1 --ports 25565 --device 1 --ports 25575"),
+            Role::guest([(DeviceId(1), [25565, 25575])])
+        );
+    }
+
+    #[test]
+    fn guest_invite_mistakes() {
+        let key = |s: &str| parse(&args(s)).unwrap_err().key;
+        assert_eq!(key("invite"), "coord.cli.missing_role");
+        assert_eq!(key("invite --role guest"), "coord.cli.guest_needs_device");
+        assert_eq!(
+            key("invite --role guest --ports 25565"),
+            "coord.cli.ports_need_device"
+        );
+        assert_eq!(
+            key("invite --role guest --device 1"),
+            "coord.cli.device_needs_ports"
+        );
+        assert_eq!(
+            key("invite --role guest --device 1 --device 2 --ports 80"),
+            "coord.cli.device_needs_ports"
+        );
+        assert_eq!(
+            key("invite --role guest --device 1 --ports 80 --ports 81"),
+            "coord.cli.ports_need_device"
+        );
+        assert_eq!(
+            key("invite --role guest --device pc --ports 80"),
+            "coord.cli.bad_device"
+        );
+        assert_eq!(
+            key("invite --role guest --device 1 --ports 0"),
+            "coord.cli.bad_ports"
+        );
+        assert_eq!(
+            key("invite --role guest --device 1 --ports ,"),
+            "coord.cli.bad_ports"
+        );
+        let e = parse(&args("invite --role guest --device 7")).unwrap_err();
+        assert_eq!(e.value, "7");
+    }
+
+    #[test]
+    fn other_mistakes() {
+        let key = |s: &str| parse(&args(s)).unwrap_err().key;
         assert_eq!(key("invite --role admin"), "coord.cli.bad_role");
-        assert_eq!(key("invite --role guest --ports 0"), "coord.cli.bad_ports");
         assert_eq!(key("invite --role"), "coord.cli.missing_value");
         assert_eq!(key("invite --port 1"), "coord.cli.unknown_flag");
         assert_eq!(key("serve --role owner"), "coord.cli.unknown_flag");
+        assert_eq!(key("devices --device 1"), "coord.cli.unknown_flag");
         assert_eq!(key("serve --listen nowhere"), "coord.cli.bad_listen");
         assert_eq!(key("serve --port 70000"), "coord.cli.bad_port");
         assert_eq!(key("serve --lang fr"), "coord.cli.bad_lang");
@@ -259,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn help_and_version() {
+    fn help_version_devices_fingerprint() {
         assert_eq!(parse(&[]).unwrap(), Command::Help);
         assert_eq!(parse(&args("--help")).unwrap(), Command::Help);
         assert_eq!(parse(&args("version")).unwrap(), Command::Version);
@@ -267,6 +388,15 @@ mod tests {
             parse(&args("fingerprint")).unwrap(),
             Command::Fingerprint { .. }
         ));
+        assert_eq!(
+            parse(&args("devices --lang es")).unwrap(),
+            Command::Devices {
+                common: Common {
+                    data_dir: None,
+                    lang: Some(Lang::Es)
+                }
+            }
+        );
     }
 
     #[test]
