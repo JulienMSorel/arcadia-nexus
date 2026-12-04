@@ -1,0 +1,161 @@
+//! Console texts of the coordinator, from the shared `i18n/*.json` files
+//! (keys `coord.*`), embedded at build time.
+
+use std::collections::BTreeMap;
+
+const EN: &str = include_str!("../../../i18n/en.json");
+const ES: &str = include_str!("../../../i18n/es.json");
+
+/// Every key the coordinator uses; a test checks they exist in both files.
+pub const KEYS: &[&str] = &[
+    "coord.banner",
+    "coord.usage",
+    "coord.data_dir",
+    "coord.tls.created",
+    "coord.tls.fingerprint",
+    "coord.serve.listening",
+    "coord.invite.created_owner",
+    "coord.invite.created_guest",
+    "coord.invite.ports",
+    "coord.error",
+    "coord.cli.unknown_command",
+    "coord.cli.unknown_flag",
+    "coord.cli.missing_value",
+    "coord.cli.bad_lang",
+    "coord.cli.bad_listen",
+    "coord.cli.bad_port",
+    "coord.cli.bad_role",
+    "coord.cli.bad_ports",
+    "coord.cli.missing_role",
+    "coord.cli.guest_needs_ports",
+    "coord.cli.owner_no_ports",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Es,
+}
+
+impl Lang {
+    /// `en`, `es`, or a locale such as `es-MX` / `en_US.UTF-8`.
+    pub fn parse(text: &str) -> Option<Lang> {
+        let lower = text.trim().to_ascii_lowercase();
+        let base = lower.split(['-', '_', '.']).next().unwrap_or("");
+        match base {
+            "en" => Some(Lang::En),
+            "es" => Some(Lang::Es),
+            _ => None,
+        }
+    }
+}
+
+/// The language to use: `--lang`, else `ARCADIA_NEXUS_LANG`, else the
+/// system locale, else English.
+pub fn pick(flag: Option<Lang>, env: Option<&str>, locale: Option<&str>) -> Lang {
+    flag.or_else(|| env.and_then(Lang::parse))
+        .or_else(|| locale.and_then(Lang::parse))
+        .unwrap_or(Lang::En)
+}
+
+/// Loaded texts for one language, falling back to English per key.
+pub struct Texts {
+    texts: BTreeMap<String, String>,
+    fallback: BTreeMap<String, String>,
+}
+
+fn load(json: &str) -> BTreeMap<String, String> {
+    serde_json::from_str(json).unwrap_or_default()
+}
+
+impl Texts {
+    pub fn new(lang: Lang) -> Texts {
+        let texts = match lang {
+            Lang::En => load(EN),
+            Lang::Es => load(ES),
+        };
+        Texts {
+            texts,
+            fallback: load(EN),
+        }
+    }
+
+    /// The text for `key`, or the key itself if it is missing everywhere.
+    pub fn t(&self, key: &str) -> String {
+        self.texts
+            .get(key)
+            .or_else(|| self.fallback.get(key))
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    /// [`Texts::t`] with `{name}` placeholders replaced.
+    pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
+        args.iter().fold(self.t(key), |text, (name, value)| {
+            text.replace(&format!("{{{name}}}"), value)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_exists_in_both_languages() {
+        let (en, es) = (load(EN), load(ES));
+        assert!(!en.is_empty() && !es.is_empty(), "i18n files must parse");
+        for key in KEYS {
+            assert!(en.contains_key(*key), "en.json misses {key}");
+            assert!(es.contains_key(*key), "es.json misses {key}");
+        }
+        let coord = |m: &BTreeMap<String, String>| {
+            m.keys()
+                .filter(|k| k.starts_with("coord."))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            coord(&en),
+            coord(&es),
+            "coord.* keys differ between en and es"
+        );
+    }
+
+    #[test]
+    fn placeholders_match_between_languages() {
+        let (en, es) = (load(EN), load(ES));
+        let holes = |s: &str| {
+            let mut v: Vec<String> = s
+                .split('{')
+                .skip(1)
+                .filter_map(|p| p.split_once('}').map(|(n, _)| n.to_string()))
+                .collect();
+            v.sort();
+            v
+        };
+        for key in KEYS {
+            assert_eq!(holes(&en[*key]), holes(&es[*key]), "placeholders of {key}");
+        }
+    }
+
+    #[test]
+    fn language_choice() {
+        assert_eq!(Lang::parse("es-MX"), Some(Lang::Es));
+        assert_eq!(Lang::parse("en_US.UTF-8"), Some(Lang::En));
+        assert_eq!(Lang::parse("fr"), None);
+        assert_eq!(pick(Some(Lang::En), Some("es"), Some("es-AR")), Lang::En);
+        assert_eq!(pick(None, Some("es"), Some("en-US")), Lang::Es);
+        assert_eq!(pick(None, None, Some("es-419")), Lang::Es);
+        assert_eq!(pick(None, Some("xx"), Some("de-DE")), Lang::En);
+    }
+
+    #[test]
+    fn formatting_and_fallback() {
+        let t = Texts::new(Lang::Es);
+        assert!(t
+            .tf("coord.serve.listening", &[("addr", "0.0.0.0:8443")])
+            .contains("0.0.0.0:8443"));
+        assert_eq!(t.t("coord.no.such.key"), "coord.no.such.key");
+    }
+}
