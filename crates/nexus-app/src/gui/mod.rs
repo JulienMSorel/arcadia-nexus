@@ -1,0 +1,361 @@
+//! The window (eframe/egui): title bar, navigation with the status band,
+//! the devices list with its detail panel, Settings, and "coming in phase
+//! N" panels for the rest. It reads `status.json` every two seconds and
+//! never writes the agent's files; theme and language go to the user's
+//! own settings file ([`crate::store::Prefs`]).
+//!
+//! Closing the window hides it; the tray icon brings it back or closes it
+//! for good (the service keeps the network running either way).
+
+mod paint;
+mod screens;
+
+use std::net::Ipv4Addr;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, IconData, ViewportBuilder, ViewportCommand};
+use nexus_core::config::Config;
+
+use crate::fonts;
+use crate::i18n::{self, Lang, Texts};
+use crate::icons::{self, Icon};
+use crate::status::StatusFile;
+use crate::store::{unix_now, DataDir, Prefs};
+use crate::theme::{layout, Theme, ThemeId};
+use crate::view;
+
+/// How often the window reads `status.json` again.
+const STATUS_EVERY: Duration = Duration::from_secs(2);
+
+/// A function that calls its argument whenever another start of the app
+/// asks for the window (see `platform::SingleInstance`).
+pub type ShowSignal = Box<dyn FnOnce(Box<dyn Fn() + Send + 'static>)>;
+
+pub struct Options {
+    pub data: DataDir,
+    pub prefs: Prefs,
+    pub config: Config,
+    pub lang_flag: Option<Lang>,
+    pub lang_var: Option<String>,
+    pub locale: Option<String>,
+    pub show_signal: Option<ShowSignal>,
+}
+
+/// The screens of the left navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Devices,
+    Minecraft,
+    Files,
+    Remote,
+    Invites,
+    Settings,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 6] = [
+        Screen::Devices,
+        Screen::Minecraft,
+        Screen::Files,
+        Screen::Remote,
+        Screen::Invites,
+        Screen::Settings,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Screen::Devices => "nav.devices",
+            Screen::Minecraft => "nav.minecraft",
+            Screen::Files => "nav.files",
+            Screen::Remote => "nav.screen",
+            Screen::Invites => "nav.invites",
+            Screen::Settings => "nav.settings",
+        }
+    }
+
+    pub fn icon(self) -> Icon {
+        match self {
+            Screen::Devices => Icon::Monitor,
+            Screen::Minecraft => Icon::Minecraft,
+            Screen::Files => Icon::Folder,
+            Screen::Remote => Icon::Screen,
+            Screen::Invites => Icon::UserPlus,
+            Screen::Settings => Icon::Gear,
+        }
+    }
+
+    /// The phase that brings a screen that is not built yet, and the i18n
+    /// key of what it will do.
+    pub fn coming(self) -> Option<(u8, &'static str)> {
+        match self {
+            Screen::Minecraft => Some((2, "app.coming_soon.minecraft")),
+            Screen::Invites => Some((2, "app.coming_soon.invites")),
+            Screen::Files => Some((3, "app.coming_soon.files")),
+            Screen::Remote => Some((4, "app.coming_soon.screen")),
+            Screen::Devices | Screen::Settings => None,
+        }
+    }
+}
+
+/// Messages from other threads (tray, second start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wake {
+    Show,
+    Quit,
+}
+
+/// The window's state.
+pub struct App {
+    data: DataDir,
+    prefs: Prefs,
+    config: Config,
+    lang_flag: Option<Lang>,
+    lang_var: Option<String>,
+    locale: Option<String>,
+
+    theme: Theme,
+    texts: Texts,
+    screen: Screen,
+    selected: Option<Ipv4Addr>,
+    status: Option<StatusFile>,
+    status_read: Option<Instant>,
+    /// When the window was last unhidden (to bring it to the front).
+    toast: Option<(String, Instant)>,
+    save_error: Option<String>,
+    wake: Receiver<Wake>,
+    #[cfg(windows)]
+    tray: Option<crate::tray::Tray>,
+    tray_line: String,
+}
+
+pub fn app_icon(theme: &Theme) -> IconData {
+    let size = 64;
+    let a = theme.accent;
+    IconData {
+        rgba: icons::rgba(Icon::Nexus, size, (a.r(), a.g(), a.b()), 1.1),
+        width: size,
+        height: size,
+    }
+}
+
+/// Opens the window; returns when it is closed for good.
+pub fn run(mut options: Options) -> Result<(), String> {
+    let theme = ThemeId::from_config(&options.config.theme).theme();
+    let viewport = ViewportBuilder::default()
+        .with_title("Arcadia Nexus")
+        .with_app_id("ArcadiaNexus")
+        .with_inner_size([layout::WINDOW_W, layout::WINDOW_H])
+        .with_min_inner_size([940.0, 600.0])
+        .with_decorations(false)
+        .with_icon(app_icon(&theme));
+    let native = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        centered: true,
+        ..eframe::NativeOptions::default()
+    };
+    let show_signal = options.show_signal.take();
+    eframe::run_native(
+        "Arcadia Nexus",
+        native,
+        Box::new(move |cc| {
+            let (tx, rx) = channel();
+            if let Some(listen) = show_signal {
+                let tx = tx.clone();
+                let ctx = cc.egui_ctx.clone();
+                listen(Box::new(move || {
+                    let _ = tx.send(Wake::Show);
+                    ctx.request_repaint();
+                }));
+            }
+            Ok(Box::new(App::new(&cc.egui_ctx, options, tx, rx)))
+        }),
+    )
+    .map_err(|e| e.to_string())
+}
+
+impl App {
+    fn new(ctx: &egui::Context, options: Options, tx: Sender<Wake>, rx: Receiver<Wake>) -> App {
+        let lang = i18n::pick_with_config(
+            options.lang_flag,
+            options.lang_var.as_deref(),
+            &options.config.language,
+            options.locale.as_deref(),
+        );
+        let theme = ThemeId::from_config(&options.config.theme).theme();
+        let mut app = App {
+            data: options.data,
+            prefs: options.prefs,
+            config: options.config,
+            lang_flag: options.lang_flag,
+            lang_var: options.lang_var,
+            locale: options.locale,
+            theme,
+            texts: Texts::new(lang),
+            screen: Screen::Devices,
+            selected: None,
+            status: None,
+            status_read: None,
+            toast: None,
+            save_error: None,
+            wake: rx,
+            #[cfg(windows)]
+            tray: None,
+            tray_line: String::new(),
+        };
+        app.apply_theme(ctx);
+        app.read_status();
+        app.tray_line = view::tray_status(&app.texts, app.status.as_ref(), unix_now());
+        #[cfg(windows)]
+        {
+            let ctx = ctx.clone();
+            let a = theme.accent;
+            app.tray = crate::tray::Tray::new(
+                &app.texts,
+                &app.tray_line,
+                (a.r(), a.g(), a.b()),
+                move |action| {
+                    let _ = tx.send(match action {
+                        crate::tray::TrayAction::Open => Wake::Show,
+                        crate::tray::TrayAction::Quit => Wake::Quit,
+                    });
+                    ctx.request_repaint();
+                },
+            )
+            .ok();
+        }
+        #[cfg(not(windows))]
+        drop(tx);
+        app
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let (defs, _missing) = fonts::for_theme(&self.theme);
+        ctx.set_fonts(defs);
+        let theme = self.theme;
+        ctx.set_theme(if theme.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        ctx.all_styles_mut(|style| screens::style(style, &theme));
+    }
+
+    fn read_status(&mut self) {
+        // Half written or unreadable: keep what we had, retry soon.
+        if let Ok(status) = self.data.load_status() {
+            self.status = status;
+        }
+        self.status_read = Some(Instant::now());
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, id: ThemeId) {
+        self.theme = id.theme();
+        self.config.theme = id.id().to_string();
+        self.apply_theme(ctx);
+        let a = self.theme.accent;
+        ctx.send_viewport_cmd(ViewportCommand::Icon(Some(app_icon(&self.theme).into())));
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.set_colour((a.r(), a.g(), a.b()));
+        }
+        #[cfg(not(windows))]
+        let _ = a;
+        self.save_prefs();
+    }
+
+    /// `None` follows Windows.
+    fn set_language(&mut self, lang: Option<Lang>) {
+        self.config.language = lang.map(|l| l.code().to_string()).unwrap_or_default();
+        let chosen = i18n::pick_with_config(
+            self.lang_flag,
+            self.lang_var.as_deref(),
+            &self.config.language,
+            self.locale.as_deref(),
+        );
+        self.texts = Texts::new(chosen);
+        self.save_prefs();
+    }
+
+    fn save_prefs(&mut self) {
+        self.save_error = self.prefs.save(&self.config).err().map(|e| {
+            self.texts.tf(
+                "settings.save_failed",
+                &[
+                    ("path", &e.path.display().to_string()),
+                    ("detail", &e.detail),
+                ],
+            )
+        });
+    }
+
+    fn hide(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn show(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn quit(&mut self) -> ! {
+        // Drop the tray icon first so it leaves the taskbar at once.
+        #[cfg(windows)]
+        drop(self.tray.take());
+        std::process::exit(0);
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(wake) = self.wake.try_recv() {
+            match wake {
+                Wake::Show => self.show(ctx),
+                Wake::Quit => self.quit(),
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide(ctx);
+        }
+        if self
+            .status_read
+            .map_or(true, |t| t.elapsed() >= STATUS_EVERY)
+        {
+            self.read_status();
+            self.tray_line = view::tray_status(&self.texts, self.status.as_ref(), unix_now());
+        }
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.update(&self.texts, &self.tray_line);
+        }
+        // Relative times move and the file changes: look again soon, also
+        // while hidden (for the tray line).
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        screens::window(self, ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        paint::c(self.theme.bg).to_normalized_gamma_f32()
+    }
+}
+
+/// Small helpers the screens use on the app state.
+impl App {
+    fn now(&self) -> u64 {
+        unix_now()
+    }
+
+    fn t(&self, key: &str) -> String {
+        self.texts.t(key)
+    }
+
+    fn toast(&mut self, text: String) {
+        self.toast = Some((text, Instant::now()));
+    }
+}

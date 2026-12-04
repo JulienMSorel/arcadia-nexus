@@ -5,11 +5,18 @@
 //! | `config.toml` | `nexus_core::config::Config` (coordinator, fingerprint, name, ports) |
 //! | `device.toml` | device id, virtual IP, **private key** and **device secret** |
 //! | `peers.json`  | last peers from the coordinator and last handshakes (public data) |
+//! | `status.json` | what the running agent reports to the window ([`crate::status`]), readable by every local user |
+//! | `agent.log`   | what the service prints (it has no console), at most about 1 MB plus `agent.log.old` |
 //!
 //! `device.toml` is secret: it is never printed or logged, and on Windows
 //! its access is limited to this user, Administrators and SYSTEM. None of
 //! these files is ever in the repo. Text conversions are pure functions;
 //! the file access is thin.
+//!
+//! The window's own settings (theme, language) live per Windows user in
+//! `%APPDATA%\Arcadia Nexus\config.toml` ([`Prefs`]): the service's folder
+//! is not writable by a normal user. Same format and upgrade rules as the
+//! agent's `config.toml`.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -23,9 +30,16 @@ use nexus_net::engine::PeerStatus;
 use nexus_net::{Identity, KnownPeer, Secret};
 use serde::{Deserialize, Serialize};
 
+use crate::status::{StatusFile, STATUS_FILE};
+
 pub const CONFIG_FILE: &str = "config.toml";
 pub const DEVICE_FILE: &str = "device.toml";
 pub const PEERS_FILE: &str = "peers.json";
+pub const LOG_FILE: &str = "agent.log";
+/// `agent.log` moves to `agent.log.old` past this size.
+pub const LOG_MAX_BYTES: u64 = 1024 * 1024;
+/// Folder under `%APPDATA%` for the window's settings.
+pub const PREFS_SUBDIR: &str = "Arcadia Nexus";
 
 /// Why a data file could not be used: an i18n key (`agent.store.*`) with
 /// the path and a technical detail.
@@ -172,6 +186,59 @@ pub fn icacls_args(path: &Path, user: &str) -> Vec<String> {
     ]
 }
 
+/// `icacls` arguments that let every local user (BUILTIN\Users) read
+/// `path`, on top of what it inherits.
+pub fn users_read_icacls_args(path: &Path) -> Vec<String> {
+    vec![
+        path.display().to_string(),
+        "/grant".into(),
+        "*S-1-5-32-545:(R)".into(),
+    ]
+}
+
+/// Where the window keeps its settings: `%APPDATA%\Arcadia Nexus\config.toml`,
+/// else `window-settings\config.toml` next to the executable.
+pub fn prefs_path(app_data: Option<&Path>, exe_dir: Option<&Path>) -> PathBuf {
+    match (app_data, exe_dir) {
+        (Some(dir), _) => dir.join(PREFS_SUBDIR).join(CONFIG_FILE),
+        (None, Some(dir)) => dir.join("window-settings").join(CONFIG_FILE),
+        (None, None) => PathBuf::from("window-settings").join(CONFIG_FILE),
+    }
+}
+
+/// The window's settings file (theme, language).
+#[derive(Debug, Clone)]
+pub struct Prefs {
+    pub path: PathBuf,
+}
+
+impl Prefs {
+    /// The settings, upgraded; defaults when the file is missing or not
+    /// TOML (a broken settings file must not stop the window). Upgrades are
+    /// written back; a failed write is ignored here.
+    pub fn load(&self) -> Config {
+        let Ok(Some(text)) = read_optional(&self.path) else {
+            return Config::default();
+        };
+        match config::parse(&text) {
+            Ok(loaded) => {
+                if loaded.needs_save() {
+                    let _ = self.save(&loaded.config);
+                }
+                loaded.config
+            }
+            Err(_) => Config::default(),
+        }
+    }
+
+    pub fn save(&self, config: &Config) -> Result<(), StoreError> {
+        let text = config
+            .to_toml()
+            .map_err(|e| StoreError::new("agent.store.write", &self.path, e))?;
+        write_file(&self.path, text.as_bytes())
+    }
+}
+
 /// The data folder.
 #[derive(Debug, Clone)]
 pub struct DataDir {
@@ -193,6 +260,59 @@ impl DataDir {
 
     pub fn peers_path(&self) -> PathBuf {
         self.path.join(PEERS_FILE)
+    }
+
+    pub fn status_path(&self) -> PathBuf {
+        self.path.join(STATUS_FILE)
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.path.join(LOG_FILE)
+    }
+
+    /// Writes `status.json` in place (so the access granted once stays).
+    /// With `grant_users`, also lets every local user read it; the second
+    /// value is a warning when that failed.
+    pub fn save_status(
+        &self,
+        status: &StatusFile,
+        grant_users: bool,
+    ) -> Result<Option<String>, StoreError> {
+        let path = self.status_path();
+        let fail = |e: std::io::Error| StoreError::new("agent.store.write", &path, e);
+        std::fs::create_dir_all(&self.path).map_err(fail)?;
+        std::fs::write(&path, status.to_json()).map_err(fail)?;
+        Ok(if grant_users {
+            allow_users_to_read(&path).err()
+        } else {
+            None
+        })
+    }
+
+    /// `status.json`: `Ok(None)` when there is none, `Err` when it cannot
+    /// be read or parsed (for example half written: try again later).
+    pub fn load_status(&self) -> Result<Option<StatusFile>, String> {
+        match read_optional(&self.status_path()) {
+            Ok(None) => Ok(None),
+            Ok(Some(text)) => StatusFile::parse(&text).map(Some),
+            Err(e) => Err(e.detail),
+        }
+    }
+
+    /// Adds a line to `agent.log`, moving a full log to `agent.log.old`.
+    pub fn append_log(&self, line: &str) {
+        use std::io::Write as _;
+        let path = self.log_path();
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{} {line}", unix_now());
+        }
     }
 
     /// The config, upgraded (and saved again when that changed it). `None`
@@ -290,6 +410,27 @@ fn restrict_access(path: &Path) -> Result<(), String> {
     } else {
         Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
+}
+
+/// Lets every local user read `path` (`icacls /grant`).
+#[cfg(windows)]
+fn allow_users_to_read(path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("icacls")
+        .args(users_read_icacls_args(path))
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_users_to_read(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]
@@ -425,6 +566,89 @@ mod tests {
         assert!(saved.contains("sync_interval_secs"));
         std::fs::write(data.config_path(), "coordinator = \"unterminated").unwrap();
         assert_eq!(data.load_config().unwrap_err().key, "agent.store.bad_file");
+    }
+
+    #[test]
+    fn status_file_is_written_in_place_and_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path().join("Agent"));
+        assert_eq!(data.load_status(), Ok(None));
+        let status = StatusFile {
+            format: 1,
+            updated: 42,
+            ..StatusFile::default()
+        };
+        let warning = data.save_status(&status, true).unwrap();
+        assert_eq!(warning, None, "users may read it");
+        assert_eq!(data.load_status(), Ok(Some(status.clone())));
+        // A second write keeps working (in place, no rename).
+        let newer = StatusFile {
+            updated: 43,
+            ..status
+        };
+        assert_eq!(data.save_status(&newer, false), Ok(None));
+        assert_eq!(data.load_status().unwrap().unwrap().updated, 43);
+        std::fs::write(data.status_path(), "{\"updated\": ").unwrap();
+        assert!(data.load_status().is_err(), "half-written file");
+    }
+
+    #[test]
+    fn status_access_adds_read_for_users_only() {
+        let args = users_read_icacls_args(Path::new("C:\\data\\status.json"));
+        assert_eq!(
+            args.join(" "),
+            "C:\\data\\status.json /grant *S-1-5-32-545:(R)"
+        );
+        assert!(!args.iter().any(|a| a.contains("inheritance")));
+    }
+
+    #[test]
+    fn log_appends_and_rolls_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = DataDir::new(dir.path().to_path_buf());
+        data.append_log("first");
+        data.append_log("second");
+        let text = std::fs::read_to_string(data.log_path()).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().nth(1).unwrap().ends_with(" second"));
+        std::fs::write(data.log_path(), vec![b'x'; LOG_MAX_BYTES as usize + 1]).unwrap();
+        data.append_log("fresh");
+        assert!(data.log_path().with_extension("log.old").exists());
+        let text = std::fs::read_to_string(data.log_path()).unwrap();
+        assert!(text.ends_with(" fresh\n") || text.ends_with(" fresh\r\n"));
+    }
+
+    #[test]
+    fn window_settings_live_per_user_and_upgrade() {
+        assert_eq!(
+            prefs_path(Some(Path::new("C:\\Users\\a\\AppData\\Roaming")), None),
+            Path::new("C:\\Users\\a\\AppData\\Roaming")
+                .join("Arcadia Nexus")
+                .join("config.toml")
+        );
+        assert_eq!(
+            prefs_path(None, Some(Path::new("D:\\apps"))),
+            Path::new("D:\\apps")
+                .join("window-settings")
+                .join("config.toml")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Prefs {
+            path: dir.path().join("Arcadia Nexus").join("config.toml"),
+        };
+        assert_eq!(prefs.load(), Config::default(), "missing file");
+        let mut c = prefs.load();
+        c.theme = "grafito".into();
+        c.language = "es".into();
+        prefs.save(&c).unwrap();
+        assert_eq!(prefs.load(), c);
+        // A version 2 file gets the window keys and is saved upgraded.
+        std::fs::write(&prefs.path, "defaults_version = 2\n").unwrap();
+        assert_eq!(prefs.load().theme, "oro_arcano");
+        let saved = std::fs::read_to_string(&prefs.path).unwrap();
+        assert!(saved.contains("theme = \"oro_arcano\""), "{saved}");
+        std::fs::write(&prefs.path, "theme = \"unterminated").unwrap();
+        assert_eq!(prefs.load(), Config::default(), "broken file");
     }
 
     #[test]

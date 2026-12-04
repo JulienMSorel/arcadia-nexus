@@ -1,7 +1,8 @@
-//! Command line of `ArcadiaNexus.exe` (headless for now; the window comes
-//! in P1-07), parsed without I/O.
+//! Command line of `ArcadiaNexus.exe`, parsed without I/O.
 //!
 //! ```text
+//! ArcadiaNexus.exe [window] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexus.exe service install|uninstall|start|stop [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
 //!                       [--name NAME] [--advertise HOST:PORT] [--port 41641]
 //!                       [--data-dir DIR] [--lang en|es]
@@ -59,11 +60,47 @@ impl std::fmt::Debug for Join {
     }
 }
 
+/// What to do with the Windows service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+    /// Windows starting the service (the service's own command line).
+    Run,
+}
+
+impl ServiceAction {
+    pub fn parse(text: &str) -> Option<ServiceAction> {
+        match text {
+            "install" => Some(ServiceAction::Install),
+            "uninstall" => Some(ServiceAction::Uninstall),
+            "start" => Some(ServiceAction::Start),
+            "stop" => Some(ServiceAction::Stop),
+            "run" => Some(ServiceAction::Run),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    /// The window (also with no arguments at all).
+    Window {
+        common: Common,
+    },
     Join(Join),
-    Run { common: Common },
-    Status { common: Common },
+    Run {
+        common: Common,
+    },
+    Status {
+        common: Common,
+    },
+    Service {
+        action: ServiceAction,
+        common: Common,
+    },
     Help,
     Version,
 }
@@ -86,14 +123,34 @@ fn err(key: &'static str, value: impl Into<String>) -> CliError {
 /// Parses the arguments after the program name. Options take their value
 /// as the next argument or after `=` (`--port=41641`).
 pub fn parse(args: &[String]) -> Result<Command, CliError> {
-    let Some((cmd, rest)) = args.split_first() else {
-        return Ok(Command::Help);
+    let Some((first, mut rest)) = args.split_first() else {
+        return Ok(Command::Window {
+            common: Common::default(),
+        });
     };
-    let cmd = cmd.as_str();
+    let mut cmd = first.as_str();
+    let mut action = None;
     match cmd {
         "help" | "--help" | "-h" | "/?" => return Ok(Command::Help),
         "version" | "--version" | "-V" => return Ok(Command::Version),
-        "join" | "run" | "status" => {}
+        "join" | "run" | "status" | "window" => {}
+        "service" => {
+            let Some((what, after)) = rest.split_first() else {
+                return Err(err("service.cli.missing_action", ""));
+            };
+            if what.starts_with("--") {
+                return Err(err("service.cli.missing_action", ""));
+            }
+            action = Some(
+                ServiceAction::parse(what).ok_or_else(|| err("service.cli.bad_action", what))?,
+            );
+            rest = after;
+        }
+        // `ArcadiaNexus.exe --lang es` opens the window too.
+        flag if flag.starts_with("--") => {
+            cmd = "window";
+            rest = args;
+        }
         other => return Err(err("agent.cli.unknown_command", other)),
     }
     let join_flags = [
@@ -139,9 +196,11 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
-    match cmd {
-        "run" => Ok(Command::Run { common }),
-        "status" => Ok(Command::Status { common }),
+    match (cmd, action) {
+        ("run", _) => Ok(Command::Run { common }),
+        ("status", _) => Ok(Command::Status { common }),
+        ("window", _) => Ok(Command::Window { common }),
+        (_, Some(action)) => Ok(Command::Service { action, common }),
         _ => parse_join(common, &values),
     }
 }
@@ -265,8 +324,84 @@ mod tests {
     }
 
     #[test]
+    fn no_arguments_open_the_window() {
+        assert_eq!(
+            parse(&[]),
+            Ok(Command::Window {
+                common: Common::default()
+            })
+        );
+        assert_eq!(
+            parse(&args("window --data-dir D:\\n --lang es")),
+            Ok(Command::Window {
+                common: Common {
+                    data_dir: Some(PathBuf::from("D:\\n")),
+                    lang: Some(Lang::Es)
+                }
+            })
+        );
+        assert_eq!(
+            parse(&args("--lang en")),
+            Ok(Command::Window {
+                common: Common {
+                    data_dir: None,
+                    lang: Some(Lang::En)
+                }
+            })
+        );
+        assert_eq!(
+            parse(&args("window --invite x")),
+            Err(err("agent.cli.unknown_flag", "--invite"))
+        );
+    }
+
+    #[test]
+    fn service_commands() {
+        for (word, action) in [
+            ("install", ServiceAction::Install),
+            ("uninstall", ServiceAction::Uninstall),
+            ("start", ServiceAction::Start),
+            ("stop", ServiceAction::Stop),
+            ("run", ServiceAction::Run),
+        ] {
+            assert_eq!(
+                parse(&args(&format!("service {word}"))),
+                Ok(Command::Service {
+                    action,
+                    common: Common::default()
+                })
+            );
+        }
+        assert_eq!(
+            parse(&args("service install --data-dir D:\\agent --lang=es")),
+            Ok(Command::Service {
+                action: ServiceAction::Install,
+                common: Common {
+                    data_dir: Some(PathBuf::from("D:\\agent")),
+                    lang: Some(Lang::Es)
+                }
+            })
+        );
+        assert_eq!(
+            parse(&args("service")),
+            Err(err("service.cli.missing_action", ""))
+        );
+        assert_eq!(
+            parse(&args("service --lang es")),
+            Err(err("service.cli.missing_action", ""))
+        );
+        assert_eq!(
+            parse(&args("service restart")),
+            Err(err("service.cli.bad_action", "restart"))
+        );
+        assert_eq!(
+            parse(&args("service start --name x")),
+            Err(err("agent.cli.unknown_flag", "--name"))
+        );
+    }
+
+    #[test]
     fn help_version_and_unknown() {
-        assert_eq!(parse(&[]), Ok(Command::Help));
         assert_eq!(parse(&args("--help")), Ok(Command::Help));
         assert_eq!(parse(&args("version")), Ok(Command::Version));
         assert_eq!(

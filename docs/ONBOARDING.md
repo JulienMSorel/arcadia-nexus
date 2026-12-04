@@ -76,7 +76,7 @@ private key never leaves it.
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
 | `nexus-ports` | lib | per-guest port sharing, Minecraft server status |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
-| `nexus-app` | bin `ArcadiaNexus.exe` | now headless: `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; later egui window, tray icon, Windows service |
+| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
@@ -192,7 +192,8 @@ ArcadiaNexusCoord.exe fingerprint
 
 ### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
 
-`ArcadiaNexus.exe` (`nexus-app`, headless until P1-07) joins the network
+`ArcadiaNexus.exe` (`nexus-app`; the window, tray and service are below
+in "`nexus-app` window, tray icon and service") joins the network
 and runs the agent from `nexus-net`:
 
 ```
@@ -268,9 +269,11 @@ thread), `transport` (sends an engine `Output` over UDP or the relay),
 `notice` (what a running tunnel reports), `windows_tunnel` (adapter, UDP
 socket, relay inbound, timer, agent thread). Keys are
 `nexus_core::identity` keys.
-`nexus-app` modules: `cli`, `i18n` (`agent.*` keys embedded with
-`include_str!`), `console` (every printed sentence), `store` (data
-folder), `main` (glue).
+`nexus-app` modules: `cli`, `i18n` (`agent.*`, `app.*`, `nav.*`,
+`settings.*`, `theme.*`, `devices.*`, `tray.*`, `service.*` keys embedded
+with `include_str!`), `console` (every printed sentence), `store` (data
+folder, `status.json`, window settings), `main` (glue); the window's
+modules are listed in the next section.
 
 Tests: `cargo test -p nexus-net` (diff, engine changes keep sessions,
 endpoint rules, backoff, HTTP parsing, fingerprint pinning) and
@@ -291,9 +294,99 @@ probe, relayed packets only from the peer's own device).
 line, the data folder files, the config upgrade on load and every text
 in en and es.
 
-Themes (`nexus-app`): Oro arcano (default), Grafito, Claro, picked in
-Settings and stored in the app config. Colours and fonts are in
-HANDOFF section 2; all three must keep text contrast at 4.5:1.
+### `nexus-app` window, tray icon and service (P1-07)
+
+```
+ArcadiaNexus.exe                    # the window (also: ArcadiaNexus.exe window [--data-dir DIR] [--lang en|es])
+ArcadiaNexus.exe service install    # administrator; registers it (starts with Windows)
+ArcadiaNexus.exe service start|stop|uninstall   # administrator
+```
+
+- **Service** `ArcadiaNexus` ("Arcadia Nexus"): automatic start, runs as
+  LocalSystem, restarts after a failure (10 s, 30 s, 60 s). It runs the
+  same agent loop as `run` with the data folder (and `--data-dir`, if
+  given at install) it was installed with, and writes its lines to
+  `agent.log` in the data folder (moved to `agent.log.old` past 1 MB).
+  `install` prints the command line the service will run; on a data
+  folder with no device yet it adds that `join` must run first. Every
+  `service` command needs an administrator terminal and says so in a
+  sentence (en/es) otherwise, as it does for the other Windows errors
+  (already installed, not installed, already running, not running,
+  being removed). Stop is answered at once (the process exits; the
+  adapter goes away with it).
+- **`status.json`** (data folder, format 1): written by the agent after
+  every sync and every engine status (`run` and the service). Public data
+  only: this device (id, name, virtual IP, role), the coordinator
+  (address, reachable, last success and attempt), the server block for
+  P1-06 (`duckdns_name`, `ports_open`, `ports_total`, `checked`; `null`
+  until then, and the window hides it) and per peer: id, name, virtual
+  IP, role (owner, or guest with ports, from an extra `/v1/peers` read
+  when roles are missing or older than 10 min), endpoint, `path`
+  (`direct`/`relay` from the engine while the last handshake is under
+  180 s old, else `null`), last handshake, bytes sent and received,
+  `latency_ms` (`null`: not measured yet). The file is rewritten in place
+  and `icacls` grants `Users` read once per run, so the window (running
+  as the user) can read it while `device.toml` stays locked. With no
+  write for 120 s the window says the service is stopped.
+- **Window** (eframe/egui, glow renderer, no Windows frame: own 36 px
+  title bar, drag to move, double click to maximize, resize at the
+  edges): left navigation (Devices, Minecraft, Files, Remote screen,
+  Invites, Settings) with the status band at its bottom (service and
+  coordinator state; DuckDNS name and ports once P1-06 fills them);
+  Devices lists "Your devices" (this device first) and "Guests" (or
+  "Shared with you" on a guest's device) with virtual IP, path and
+  latency or last seen; the detail panel shows connection (path,
+  latency, transferred, encryption) and device cards and "Copy IP".
+  Minecraft, Files, Remote screen and Invites show "Coming in phase N".
+  The window reads `status.json` every 2 s and never writes the agent's
+  files. Starting the exe again brings the running window forward (one
+  window per Windows session). Started by a double click, it closes its
+  own console window.
+- **Tray icon**: click opens the window; menu: Open, a status line,
+  "Close the window" (the service keeps the network running). Closing
+  the window (X) only hides it to the tray.
+- **Settings**: theme (applies at once) and language (Same as Windows,
+  English, Español), stored per Windows user in
+  `%APPDATA%\Arcadia Nexus\config.toml` (same `nexus_core::config`
+  format, `defaults_version` 3 adds `theme` and `language`; the service's
+  data folder is not writable by a user). Language order: `--lang`, else
+  `ARCADIA_NEXUS_LANG`, else the saved language, else the system locale.
+- **Themes**: Oro arcano (default; #17131f / #e2b33c, Cinzel titles,
+  Inter text), Grafito (#121518 / #5aa9e6, Space Grotesk titles, Inter
+  text), Claro (white / #e23d12, Sofia Sans Condensed titles, Instrument
+  Sans text). Colours, sizes, spacing and radii come from the mockups
+  (`theme.rs`). Every text/background pair keeps WCAG contrast of at
+  least 4.5:1 (unit test); for that Claro's filled buttons use #d6390f
+  and its accent text #c4340d (#e23d12 with white text is 4.28:1), and
+  #e23d12 stays for decoration.
+- **Fonts** (bundled, `crates/nexus-app/assets/fonts/`): variable TTFs
+  from the official google/fonts repository (`ofl/<family>/`), each
+  under the SIL Open Font License 1.1 with its `OFL-<Name>.txt` next to
+  it: `Cinzel-Variable.ttf`, `Inter-Variable.ttf`,
+  `SpaceGrotesk-Variable.ttf`, `SofiaSansCondensed-Variable.ttf`,
+  `InstrumentSans-Variable.ttf`. `build.rs` embeds the files present
+  with `include_bytes!`. Weights are set on the `wght` axis (titles
+  700, text 400, semibold 600). These are the only fonts: eframe's
+  `default_fonts` feature is off (egui's default fonts include
+  Ubuntu-Light under the Ubuntu Font Licence, not on CLAUDE.md's list).
+  Every family (body, semibold, titles, and egui's monospace, which uses
+  the body face) lists the theme face and then Inter for any glyph the
+  face lacks; a unit test checks that every character of the window's
+  en/es texts, plus "…", "·", "≈", arrows and the no-break space, has a
+  glyph in every family of every theme. Icons and title-bar buttons are
+  drawn shapes, not glyphs.
+
+Modules: `theme` (tokens, WCAG contrast), `fonts`, `icons` (the
+mockups' line icons, rasterized for the window and tray icons),
+`status` (file format, `Tracker`), `view` (pure view models and texts
+for the list, detail panel, status band and tray), `gui` (`mod`: app
+state; `screens`; `paint`), `tray`, `service`, `platform` (single
+instance, console). Tests: theme contrast for every pair, mockup
+colours, fonts on the `wght` axis, status file round trip and tracker,
+view models on the mockup network (owner and guest), config upgrade
+2 -> 3, CLI (`window`, `service ...`), service error texts. Not covered
+by tests: the window itself, the tray and the service under Windows
+(section 6.4).
 
 ## 6. Build and test
 
@@ -576,8 +669,34 @@ If it does not work:
 | Tunnel up through the relay, ping times out | ping firewall rule on the pinged device |
 | `status` shows `path unknown` | `run` has not synced since this build; wait 15 s |
 
+### 6.4 Window, tray icon and service (P1-07)
+
+Untested by Claude (needs administrator rights and Greg's desktop):
+
+1. On the PC (joined in 6.2), stop any `run` terminal. In an
+   administrator terminal: `.\ArcadiaNexus.exe service install`, then
+   `.\ArcadiaNexus.exe service start`. `services.msc` shows "Arcadia
+   Nexus" running; `agent.log` in `%ProgramData%\Arcadia Nexus\Agent`
+   gets the same lines `run` prints; `status.json` appears next to it.
+2. In a normal (not administrator) terminal, `service start` says it
+   needs administrator rights.
+3. Double click `ArcadiaNexus.exe` in Explorer: the window opens (no
+   console stays), the band says "Coordinator reachable", the laptop is
+   listed with its path (`direct`/`relay`) and "Copy IP" copies its
+   virtual IP. Start it again: the same window comes forward.
+4. Settings: switch the three themes and the language; close and open
+   the window: both are remembered. Click X: the window hides, the tray
+   icon stays; a click on it opens the window; its menu shows the status
+   line; "Close the window" ends the window while `ping` to the laptop
+   keeps working (the service runs).
+5. `service stop`: within 2 minutes the window says the service is
+   stopped. `service uninstall` removes it.
+
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
 boringtun (WireGuard), wintun (adapter; its DLL is redistributable),
 tokio, axum, rusqlite (bundled SQLite), rustls, serde, egui/eframe,
-tray-icon, windows (Win32 APIs). Check each new dependency's licence.
+tray-icon (with muda), windows-service, windows-sys (Win32 APIs). Check
+each new dependency's licence. Fonts are assets with their own
+licences: the window ships only the bundled theme fonts (SIL OFL 1.1);
+egui's default fonts are left out (see the P1-07 section).
