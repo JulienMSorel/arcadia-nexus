@@ -133,8 +133,8 @@ pub struct Face {
     pub weight: f32,
 }
 
-/// The faces a theme wants. Any file may be missing: then egui's default
-/// font is used.
+/// The faces a theme wants, all bundled (see `fonts`); Inter backs up
+/// glyphs a face lacks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeFonts {
     /// Titles: the brand name in the nav and the screen headings.

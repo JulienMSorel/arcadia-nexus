@@ -365,12 +365,16 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   it: `Cinzel-Variable.ttf`, `Inter-Variable.ttf`,
   `SpaceGrotesk-Variable.ttf`, `SofiaSansCondensed-Variable.ttf`,
   `InstrumentSans-Variable.ttf`. `build.rs` embeds the files present
-  with `include_bytes!`; a missing file falls back to egui's default
-  font. Weights are set on the `wght` axis (titles 700, text 400,
-  semibold 600). egui's own default fonts (eframe feature
-  `default_fonts`, crate `epaint_default_fonts`: Ubuntu-Light under the
-  Ubuntu Font Licence 1.0, Hack, Noto Emoji under OFL, emoji-icon-font
-  under MIT) are kept as glyph fallback.
+  with `include_bytes!`. Weights are set on the `wght` axis (titles
+  700, text 400, semibold 600). These are the only fonts: eframe's
+  `default_fonts` feature is off (egui's default fonts include
+  Ubuntu-Light under the Ubuntu Font Licence, not on CLAUDE.md's list).
+  Every family (body, semibold, titles, and egui's monospace, which uses
+  the body face) lists the theme face and then Inter for any glyph the
+  face lacks; a unit test checks that every character of the window's
+  en/es texts, plus "…", "·", "≈", arrows and the no-break space, has a
+  glyph in every family of every theme. Icons and title-bar buttons are
+  drawn shapes, not glyphs.
 
 Modules: `theme` (tokens, WCAG contrast), `fonts`, `icons` (the
 mockups' line icons, rasterized for the window and tray icons),
@@ -694,5 +698,5 @@ boringtun (WireGuard), wintun (adapter; its DLL is redistributable),
 tokio, axum, rusqlite (bundled SQLite), rustls, serde, egui/eframe,
 tray-icon (with muda), windows-service, windows-sys (Win32 APIs). Check
 each new dependency's licence. Fonts are assets with their own
-licences: the bundled theme fonts (SIL OFL 1.1) and egui's default fonts
-(OFL 1.1, Ubuntu Font Licence 1.0, MIT; see the P1-07 section).
+licences: the window ships only the bundled theme fonts (SIL OFL 1.1);
+egui's default fonts are left out (see the P1-07 section).
