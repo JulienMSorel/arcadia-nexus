@@ -1,0 +1,415 @@
+//! Command line of `ArcadiaNexus.exe` (headless for now; the window comes
+//! in P1-07), parsed without I/O.
+//!
+//! ```text
+//! ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
+//!                       [--name NAME] [--advertise HOST:PORT] [--port 41641]
+//!                       [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexus.exe run    [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexus.exe help | version
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use nexus_net::coord_client::{normalize_fingerprint, split_host_port};
+
+use crate::i18n::Lang;
+
+/// Folder under `%ProgramData%` (Windows).
+pub const PROGRAM_DATA_SUBDIR: &[&str] = &["Arcadia Nexus", "Agent"];
+/// Folder next to the executable when `%ProgramData%` is not set.
+pub const EXE_SUBDIR: &str = "agent-data";
+/// Longest device name the coordinator accepts.
+pub const MAX_NAME_CHARS: usize = 64;
+
+/// Flags every command takes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Common {
+    pub data_dir: Option<PathBuf>,
+    pub lang: Option<Lang>,
+}
+
+/// What `join` needs. The invite is a one-time secret: `Debug` hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Join {
+    pub common: Common,
+    /// `host:port` of the coordinator.
+    pub coordinator: String,
+    /// Normalised SHA-256 fingerprint (`AB:CD:...`).
+    pub fingerprint: String,
+    pub invite: String,
+    pub name: Option<String>,
+    /// `host:port` other devices should use (the PC with the coordinator).
+    pub advertise: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl std::fmt::Debug for Join {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Join")
+            .field("common", &self.common)
+            .field("coordinator", &self.coordinator)
+            .field("fingerprint", &self.fingerprint)
+            .field("invite", &"<redacted>")
+            .field("name", &self.name)
+            .field("advertise", &self.advertise)
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Join(Join),
+    Run { common: Common },
+    Status { common: Common },
+    Help,
+    Version,
+}
+
+/// A command line mistake: an i18n key (`agent.cli.*`) and the offending
+/// value (`{value}` in the text).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError {
+    pub key: &'static str,
+    pub value: String,
+}
+
+fn err(key: &'static str, value: impl Into<String>) -> CliError {
+    CliError {
+        key,
+        value: value.into(),
+    }
+}
+
+/// Parses the arguments after the program name. Options take their value
+/// as the next argument or after `=` (`--port=41641`).
+pub fn parse(args: &[String]) -> Result<Command, CliError> {
+    let Some((cmd, rest)) = args.split_first() else {
+        return Ok(Command::Help);
+    };
+    let cmd = cmd.as_str();
+    match cmd {
+        "help" | "--help" | "-h" | "/?" => return Ok(Command::Help),
+        "version" | "--version" | "-V" => return Ok(Command::Version),
+        "join" | "run" | "status" => {}
+        other => return Err(err("agent.cli.unknown_command", other)),
+    }
+    let join_flags = [
+        "--coordinator",
+        "--fingerprint",
+        "--invite",
+        "--name",
+        "--advertise",
+        "--port",
+    ];
+
+    let mut common = Common::default();
+    let mut values: Vec<(&str, String)> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let known = matches!(flag, "--data-dir" | "--lang")
+            || (cmd == "join" && join_flags.contains(&flag));
+        if !known {
+            return Err(err("agent.cli.unknown_flag", arg));
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                i += 1;
+                rest.get(i)
+                    .cloned()
+                    .ok_or_else(|| err("agent.cli.missing_value", flag))?
+            }
+        };
+        match flag {
+            "--data-dir" => common.data_dir = Some(PathBuf::from(value)),
+            "--lang" => {
+                common.lang =
+                    Some(Lang::parse(&value).ok_or_else(|| err("agent.cli.bad_lang", &value))?)
+            }
+            _ => values.push((join_flags.iter().find(|f| **f == flag).unwrap(), value)),
+        }
+        i += 1;
+    }
+
+    match cmd {
+        "run" => Ok(Command::Run { common }),
+        "status" => Ok(Command::Status { common }),
+        _ => parse_join(common, &values),
+    }
+}
+
+fn parse_join(common: Common, values: &[(&str, String)]) -> Result<Command, CliError> {
+    let get = |flag: &str| {
+        values
+            .iter()
+            .rev()
+            .find(|(f, _)| *f == flag)
+            .map(|(_, v)| v.trim().to_string())
+    };
+    let need = |flag: &'static str| get(flag).ok_or_else(|| err("agent.cli.missing_flag", flag));
+
+    let coordinator = need("--coordinator")?;
+    let (host, port) = split_host_port(&coordinator)
+        .ok_or_else(|| err("agent.cli.bad_coordinator", &coordinator))?;
+    let coordinator = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let fingerprint = need("--fingerprint")?;
+    let fingerprint = normalize_fingerprint(&fingerprint)
+        .ok_or_else(|| err("agent.cli.bad_fingerprint", &fingerprint))?;
+    let invite = need("--invite")?;
+    if invite.is_empty() || invite.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(err("agent.cli.bad_invite", ""));
+    }
+    let name = get("--name");
+    if let Some(name) = &name {
+        if !valid_name(name) {
+            return Err(err("agent.cli.bad_name", name));
+        }
+    }
+    let advertise = get("--advertise");
+    if let Some(a) = &advertise {
+        if split_host_port(a).is_none() {
+            return Err(err("agent.cli.bad_advertise", a));
+        }
+    }
+    let port = match get("--port") {
+        None => None,
+        Some(p) => Some(
+            p.parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| err("agent.cli.bad_port", &p))?,
+        ),
+    };
+    Ok(Command::Join(Join {
+        common,
+        coordinator,
+        fingerprint,
+        invite,
+        name,
+        advertise,
+        port,
+    }))
+}
+
+/// A device name the coordinator accepts: 1 to 64 characters after
+/// trimming, no control characters.
+pub fn valid_name(name: &str) -> bool {
+    let name = name.trim();
+    let chars = name.chars().count();
+    chars > 0 && chars <= MAX_NAME_CHARS && !name.chars().any(char::is_control)
+}
+
+/// The name to register: `--name`, else the computer name, else "Device".
+pub fn device_name(flag: Option<&str>, computer_name: Option<&str>) -> String {
+    flag.map(str::trim)
+        .or(computer_name.map(str::trim).filter(|n| valid_name(n)))
+        .unwrap_or("Device")
+        .to_string()
+}
+
+/// The `--lang` value anywhere in `args`, so even a parse error can be
+/// shown in the language asked for.
+pub fn lang_flag(args: &[String]) -> Option<Lang> {
+    args.iter().enumerate().find_map(|(i, a)| {
+        if let Some(v) = a.strip_prefix("--lang=") {
+            Lang::parse(v)
+        } else if a == "--lang" {
+            args.get(i + 1).and_then(|v| Lang::parse(v))
+        } else {
+            None
+        }
+    })
+}
+
+/// Where data lives when `--data-dir` is not given:
+/// `%ProgramData%\Arcadia Nexus\Agent`, else `agent-data` next to the
+/// executable. Never the current folder, so a run from the repo does not
+/// drop keys into it.
+pub fn default_data_dir(program_data: Option<&Path>, exe_dir: Option<&Path>) -> PathBuf {
+    match (program_data, exe_dir) {
+        (Some(pd), _) => PROGRAM_DATA_SUBDIR
+            .iter()
+            .fold(pd.to_path_buf(), |p, s| p.join(s)),
+        (None, Some(dir)) => dir.join(EXE_SUBDIR),
+        (None, None) => PathBuf::from(EXE_SUBDIR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    const FP: &str = "abababababababababababababababababababababababababababababababab";
+    const TOKEN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    fn join_args(extra: &str) -> Vec<String> {
+        args(&format!(
+            "join --coordinator example.duckdns.org:8443 --fingerprint {FP} --invite {TOKEN} {extra}"
+        ))
+    }
+
+    #[test]
+    fn help_version_and_unknown() {
+        assert_eq!(parse(&[]), Ok(Command::Help));
+        assert_eq!(parse(&args("--help")), Ok(Command::Help));
+        assert_eq!(parse(&args("version")), Ok(Command::Version));
+        assert_eq!(
+            parse(&args("serve")),
+            Err(err("agent.cli.unknown_command", "serve"))
+        );
+    }
+
+    #[test]
+    fn run_and_status_take_data_dir_and_lang() {
+        assert_eq!(
+            parse(&args("run")),
+            Ok(Command::Run {
+                common: Common::default()
+            })
+        );
+        assert_eq!(
+            parse(&args("status --data-dir D:\\nexus --lang=es")),
+            Ok(Command::Status {
+                common: Common {
+                    data_dir: Some(PathBuf::from("D:\\nexus")),
+                    lang: Some(Lang::Es)
+                }
+            })
+        );
+        assert_eq!(
+            parse(&args("run --invite x")),
+            Err(err("agent.cli.unknown_flag", "--invite"))
+        );
+        assert_eq!(
+            parse(&args("run --data-dir")),
+            Err(err("agent.cli.missing_value", "--data-dir"))
+        );
+        assert_eq!(
+            parse(&args("run --lang fr")),
+            Err(err("agent.cli.bad_lang", "fr"))
+        );
+    }
+
+    #[test]
+    fn join_with_every_option() {
+        let Ok(Command::Join(j)) = parse(&join_args(
+            "--name Laptop --advertise example.duckdns.org:41641 --port 51820 --lang en",
+        )) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "example.duckdns.org:8443");
+        assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+        assert_eq!(j.invite, TOKEN);
+        assert_eq!(j.name.as_deref(), Some("Laptop"));
+        assert_eq!(j.advertise.as_deref(), Some("example.duckdns.org:41641"));
+        assert_eq!(j.port, Some(51820));
+        assert_eq!(j.common.lang, Some(Lang::En));
+        assert!(!format!("{j:?}").contains(TOKEN), "invite is hidden");
+    }
+
+    #[test]
+    fn join_needs_coordinator_fingerprint_and_invite() {
+        assert_eq!(
+            parse(&args("join --invite x")),
+            Err(err("agent.cli.missing_flag", "--coordinator"))
+        );
+        assert_eq!(
+            parse(&args("join --coordinator h:8443 --invite x")),
+            Err(err("agent.cli.missing_flag", "--fingerprint"))
+        );
+        assert_eq!(
+            parse(&args(&format!(
+                "join --coordinator h:8443 --fingerprint {FP}"
+            ))),
+            Err(err("agent.cli.missing_flag", "--invite"))
+        );
+    }
+
+    #[test]
+    fn join_rejects_bad_values() {
+        let bad = |extra: &str| parse(&join_args(extra)).unwrap_err().key;
+        assert_eq!(bad("--port 0"), "agent.cli.bad_port");
+        assert_eq!(bad("--port 70000"), "agent.cli.bad_port");
+        assert_eq!(
+            bad("--advertise example.duckdns.org"),
+            "agent.cli.bad_advertise"
+        );
+        assert_eq!(
+            bad(&format!("--name {}", "x".repeat(65))),
+            "agent.cli.bad_name"
+        );
+        assert_eq!(bad("--mtu 1400"), "agent.cli.unknown_flag");
+        assert_eq!(
+            parse(&args(&format!(
+                "join --coordinator example.duckdns.org --fingerprint {FP} --invite {TOKEN}"
+            ))),
+            Err(err("agent.cli.bad_coordinator", "example.duckdns.org"))
+        );
+        assert_eq!(
+            parse(&args(&format!(
+                "join --coordinator h:8443 --fingerprint AB:CD --invite {TOKEN}"
+            ))),
+            Err(err("agent.cli.bad_fingerprint", "AB:CD"))
+        );
+    }
+
+    #[test]
+    fn fingerprint_with_colons_and_ipv6_coordinator() {
+        let fp = vec!["ab"; 32].join(":");
+        let Ok(Command::Join(j)) = parse(&args(&format!(
+            "join --coordinator=[2001:db8::1]:8443 --fingerprint={fp} --invite={TOKEN}"
+        ))) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "[2001:db8::1]:8443");
+        assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+    }
+
+    #[test]
+    fn device_names() {
+        assert_eq!(device_name(Some(" Laptop "), Some("DESKTOP-1")), "Laptop");
+        assert_eq!(device_name(None, Some("DESKTOP-1")), "DESKTOP-1");
+        assert_eq!(device_name(None, Some("  ")), "Device");
+        assert_eq!(device_name(None, None), "Device");
+        assert!(valid_name("PC de Greg"));
+        assert!(!valid_name("a\tb"));
+    }
+
+    #[test]
+    fn lang_flag_is_found_anywhere() {
+        assert_eq!(lang_flag(&args("join --bogus --lang es")), Some(Lang::Es));
+        assert_eq!(lang_flag(&args("run --lang=en")), Some(Lang::En));
+        assert_eq!(lang_flag(&args("run")), None);
+    }
+
+    #[test]
+    fn data_dir_defaults() {
+        assert_eq!(
+            default_data_dir(Some(Path::new("C:\\ProgramData")), None),
+            Path::new("C:\\ProgramData")
+                .join("Arcadia Nexus")
+                .join("Agent")
+        );
+        assert_eq!(
+            default_data_dir(None, Some(Path::new("D:\\apps"))),
+            Path::new("D:\\apps").join("agent-data")
+        );
+        assert_eq!(default_data_dir(None, None), PathBuf::from("agent-data"));
+    }
+}

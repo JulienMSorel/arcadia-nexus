@@ -873,6 +873,12 @@ name = "nexus-app"
 version = "0.1.0"
 dependencies = [
  "nexus-core",
+ "nexus-net",
+ "serde",
+ "serde_json",
+ "sys-locale",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
