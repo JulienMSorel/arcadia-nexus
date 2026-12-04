@@ -5,6 +5,7 @@ pub mod config;
 pub mod device;
 pub mod identity;
 pub mod permissions;
+pub mod proto;
 pub mod vip;
 
 /// Workspace version, shared by every crate.
