@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use nexus_coord::cli::{self, Command, Common};
 use nexus_coord::i18n::{self, Texts};
-use nexus_coord::store::Store;
-use nexus_coord::{api, server, tls};
+use nexus_coord::store::{Store, StoreError};
+use nexus_coord::{console, server, tls};
+use nexus_core::device::Role;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -43,13 +44,13 @@ fn main() -> ExitCode {
             let t = texts(common.lang);
             run_serve(&t, common, *listen).map_err(|e| (t, e))
         }
-        Command::Invite {
-            common,
-            role,
-            ports,
-        } => {
+        Command::Invite { common, role } => {
             let t = texts(common.lang);
-            run_invite(&t, common, *role, ports).map_err(|e| (t, e))
+            run_invite(&t, common, role).map_err(|e| (t, e))
+        }
+        Command::Devices { common } => {
+            let t = texts(common.lang);
+            run_devices(&t, common).map_err(|e| (t, e))
         }
         Command::Fingerprint { common } => {
             let t = texts(common.lang);
@@ -104,22 +105,56 @@ fn open_tls(t: &Texts, dir: &Path) -> Result<tls::TlsMaterial, BoxError> {
     Ok(material)
 }
 
-fn run_invite(t: &Texts, common: &Common, role: api::Role, ports: &[u16]) -> Result<(), BoxError> {
+fn run_invite(t: &Texts, common: &Common, role: &Role) -> Result<(), BoxError> {
     let dir = data_dir(common);
     open_tls(t, &dir)?;
     let store = Store::open(&dir.join(cli::DB_FILE))?;
-    let token = store.create_invite(role, ports)?;
+    let devices = store.devices()?;
+    let token = match store.create_invite(role) {
+        Ok(token) => token,
+        Err(StoreError::UnknownDevice(id)) => {
+            return Err(t
+                .tf("coord.invite.unknown_device", &[("id", &id.to_string())])
+                .into())
+        }
+        Err(StoreError::NotAnOwner(id)) => {
+            let name = devices
+                .iter()
+                .find(|d| d.device_id == id)
+                .map_or("?", |d| d.name.as_str());
+            return Err(t
+                .tf(
+                    "coord.invite.not_owner",
+                    &[("id", &id.to_string()), ("name", name)],
+                )
+                .into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     println!();
     match role {
-        api::Role::Owner => println!("{}", t.t("coord.invite.created_owner")),
-        api::Role::Guest => {
+        Role::Owner => println!("{}", t.t("coord.invite.created_owner")),
+        Role::Guest { access } => {
+            for line in console::guest_invite_lines(t, access, &devices) {
+                println!("{line}");
+            }
             println!("{}", t.t("coord.invite.created_guest"));
-            let list = api::ports_to_text(ports);
-            println!("{}", t.tf("coord.invite.ports", &[("ports", &list)]));
         }
     }
     // The token alone on its own line, easy to copy.
     println!("{token}");
+    Ok(())
+}
+
+fn run_devices(t: &Texts, common: &Common) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    println!(
+        "{}",
+        t.tf("coord.data_dir", &[("path", &dir.display().to_string())])
+    );
+    let store = Store::open(&dir.join(cli::DB_FILE))?;
+    println!();
+    println!("{}", console::devices_table(t, &store.devices()?));
     Ok(())
 }
 
