@@ -1,22 +1,28 @@
 //! Arcadia Nexus networking: WireGuard tunnels (boringtun) over a wintun
 //! virtual adapter, with peers from the coordinator (agent loop, P1-04) or
-//! from a static test config (P1-03). See docs/ONBOARDING.md.
+//! from a static test config (P1-03), each reached directly over UDP or
+//! through the coordinator's relay (P1-05). See docs/ONBOARDING.md.
 //!
 //! Pure modules (tested everywhere): [`test_config`], [`routing`],
-//! [`engine`], [`peer_sync`], [`adapter`], [`notice`], and the decisions in
-//! [`agent`] and [`coord_client`]. I/O: [`coord_client::CoordClient`]
-//! (HTTPS to the coordinator), [`agent::Agent`] (the sync loop),
-//! [`run_tunnel`] and [`run_agent`] (Windows adapter and UDP socket).
-//! Keys are `nexus_core::identity` keys.
+//! [`engine`], [`path`], [`peer_sync`], [`adapter`], [`notice`], and the
+//! decisions in [`agent`], [`coord_client`] and [`relay_client`]. I/O:
+//! [`coord_client::CoordClient`] (HTTPS to the coordinator),
+//! [`relay_client::RelayClient`] (the relay connection),
+//! [`agent::Agent`] (the sync loop), [`transport::Transport`] (UDP socket
+//! and relay), [`run_tunnel`] and [`run_agent`] (Windows adapter). Keys are
+//! `nexus_core::identity` keys.
 
 pub mod adapter;
 pub mod agent;
 pub mod coord_client;
 pub mod engine;
 pub mod notice;
+pub mod path;
 pub mod peer_sync;
+pub mod relay_client;
 pub mod routing;
 pub mod test_config;
+pub mod transport;
 
 #[cfg(windows)]
 mod windows_tunnel;
@@ -29,7 +35,10 @@ pub use agent::{Agent, AgentEvent, AgentSettings, Identity, KnownPeer};
 pub use coord_client::{CoordClient, CoordError, Secret};
 pub use engine::Engine;
 pub use notice::{Notice, Notify};
+pub use path::PathKind;
+pub use relay_client::{RelayClient, RelayEvent, RelayInbound};
 pub use test_config::TestConfig;
+pub use transport::Transport;
 
 /// Status lines of the static test tunnel, every 10 s.
 const TUNNEL_STATUS_EVERY: Duration = Duration::from_secs(10);

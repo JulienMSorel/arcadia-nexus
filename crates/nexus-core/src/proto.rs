@@ -9,6 +9,7 @@
 //! | GET    | `/v1/peers`    | bearer | -                     | [`PeersResponse`]      |
 //! | PUT    | `/v1/endpoint` | bearer | [`EndpointRequest`]   | 204, no body           |
 //! | GET    | `/v1/whoami`   | bearer | -                     | [`WhoAmIResponse`]     |
+//! | GET    | `/v1/relay`    | bearer | - (HTTP/1.1 Upgrade)  | 101, then [`relay`] frames |
 //!
 //! Bearer = `Authorization: Bearer <secret>`, the secret from register.
 //! Every error answer is an [`ErrorResponse`]: `{"error": "<code>"}`.
@@ -40,6 +41,7 @@ pub mod path {
     pub const PEERS: &str = "/v1/peers";
     pub const ENDPOINT: &str = "/v1/endpoint";
     pub const WHOAMI: &str = "/v1/whoami";
+    pub const RELAY: &str = "/v1/relay";
 }
 
 /// `POST /v1/register`: a new device redeems a one-time invite.
@@ -285,6 +287,9 @@ pub enum ErrorCode {
     NotFound,
     PublicKeyTaken,
     AddressSpaceFull,
+    /// `/v1/relay` without `Connection: Upgrade` and
+    /// `Upgrade: arcadia-relay/1` ([`relay::UPGRADE`]).
+    UpgradeRequired,
     Internal,
     /// A code this build does not know (sent by a newer coordinator).
     #[serde(other)]
@@ -304,6 +309,7 @@ impl ErrorCode {
             ErrorCode::InviteUnknown | ErrorCode::InviteUsed => 403,
             ErrorCode::NotFound => 404,
             ErrorCode::PublicKeyTaken => 409,
+            ErrorCode::UpgradeRequired => 426,
             ErrorCode::AddressSpaceFull => 503,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
         }
@@ -323,6 +329,7 @@ impl ErrorCode {
             ErrorCode::NotFound => "not_found",
             ErrorCode::PublicKeyTaken => "public_key_taken",
             ErrorCode::AddressSpaceFull => "address_space_full",
+            ErrorCode::UpgradeRequired => "upgrade_required",
             ErrorCode::Internal => "internal",
             ErrorCode::Unknown => "unknown",
         }
@@ -339,6 +346,484 @@ impl fmt::Display for ErrorCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub error: ErrorCode,
+}
+
+/// The relay: WireGuard datagrams forwarded by the coordinator between two
+/// devices that cannot reach each other directly. No I/O here: the frame
+/// codec, the upgrade headers and who may relay to whom.
+///
+/// **Connection.** The device opens one long-lived TLS connection to the
+/// coordinator's API port (8443, the same pinned certificate) and asks
+/// for an HTTP/1.1 upgrade:
+///
+/// ```text
+/// GET /v1/relay HTTP/1.1
+/// Host: <coordinator>
+/// Authorization: Bearer <secret>
+/// Connection: Upgrade
+/// Upgrade: arcadia-relay/1
+/// ```
+///
+/// The coordinator answers `101 Switching Protocols` (same `Upgrade`
+/// header); from then on both directions carry [`Frame`]s and nothing
+/// else. Errors before the upgrade are the usual JSON answers
+/// (`unauthorized` 401, `upgrade_required` 426). One relay connection per
+/// device: a new one replaces (closes) the old one.
+///
+/// **Frames.** `kind: u8`, `length: u16` big-endian (bytes after the
+/// header), then the body:
+///
+/// | kind | name        | direction | body |
+/// |------|-------------|-----------|------|
+/// | 1    | `Send`      | device -> coordinator | `to: u64 BE`, payload (1..=[`MAX_PAYLOAD`] bytes) |
+/// | 2    | `Deliver`   | coordinator -> device | `from: u64 BE`, payload |
+/// | 3    | `Refused`   | coordinator -> device | `to: u64 BE`, reason `u8` (1 not allowed, 2 offline) |
+/// | 4    | `KeepAlive` | both | empty; the coordinator answers each one |
+///
+/// The payload is an already-encrypted WireGuard datagram: the
+/// coordinator only forwards it (CLAUDE.md rule 2), and only between
+/// devices [`may_relay`] allows. A full queue drops frames, like UDP.
+/// Anything malformed (unknown kind, wrong length, oversize) closes the
+/// connection; a new frame kind comes with a new `Upgrade` token.
+pub mod relay {
+    use crate::device::{Device, DeviceId};
+    use crate::permissions;
+    use std::fmt;
+
+    /// The `Upgrade` token of this protocol version.
+    pub const UPGRADE: &str = "arcadia-relay/1";
+    /// Largest payload in one frame: a WireGuard datagram for a 1500-byte
+    /// adapter MTU (1532 bytes) fits with room to spare.
+    pub const MAX_PAYLOAD: usize = 2048;
+    /// `kind` + `length`.
+    pub const HEADER_LEN: usize = 3;
+    const ID_LEN: usize = 8;
+    /// Largest body: device id + payload.
+    pub const MAX_BODY: usize = ID_LEN + MAX_PAYLOAD;
+    /// Largest frame on the wire.
+    pub const MAX_FRAME: usize = HEADER_LEN + MAX_BODY;
+
+    const KIND_SEND: u8 = 1;
+    const KIND_DELIVER: u8 = 2;
+    const KIND_REFUSED: u8 = 3;
+    const KIND_KEEPALIVE: u8 = 4;
+
+    /// Why the coordinator did not forward a frame.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum RefuseReason {
+        /// [`may_relay`] does not allow this pair of devices.
+        NotAllowed,
+        /// The target has no relay connection right now.
+        Offline,
+    }
+
+    impl RefuseReason {
+        fn byte(self) -> u8 {
+            match self {
+                RefuseReason::NotAllowed => 1,
+                RefuseReason::Offline => 2,
+            }
+        }
+
+        fn from_byte(b: u8) -> Option<Self> {
+            match b {
+                1 => Some(RefuseReason::NotAllowed),
+                2 => Some(RefuseReason::Offline),
+                _ => None,
+            }
+        }
+    }
+
+    /// One relay frame.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Frame {
+        /// Device -> coordinator: forward `payload` to device `to`.
+        Send { to: DeviceId, payload: Vec<u8> },
+        /// Coordinator -> device: `payload` sent by device `from`.
+        Deliver { from: DeviceId, payload: Vec<u8> },
+        /// Coordinator -> device: a `Send` to `to` was dropped.
+        Refused { to: DeviceId, reason: RefuseReason },
+        /// Either way: keeps the connection (and NAT mappings) alive.
+        KeepAlive,
+    }
+
+    /// A frame that cannot be encoded or decoded. Decoding errors close the
+    /// connection.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FrameError {
+        /// A kind this version does not know.
+        UnknownKind(u8),
+        /// The length is larger than [`MAX_BODY`] (or a payload larger
+        /// than [`MAX_PAYLOAD`] was to be encoded).
+        TooLarge(usize),
+        /// The length does not fit the kind (for example a `KeepAlive`
+        /// with a body, or a `Send` without a payload).
+        BadLength { kind: u8, length: usize },
+        /// A `Refused` frame with an unknown reason.
+        BadReason(u8),
+    }
+
+    impl fmt::Display for FrameError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                FrameError::UnknownKind(k) => write!(f, "unknown relay frame kind {k}"),
+                FrameError::TooLarge(n) => write!(f, "relay frame too large ({n} bytes)"),
+                FrameError::BadLength { kind, length } => {
+                    write!(f, "relay frame kind {kind} with a {length}-byte body")
+                }
+                FrameError::BadReason(r) => write!(f, "unknown relay refusal reason {r}"),
+            }
+        }
+    }
+
+    impl std::error::Error for FrameError {}
+
+    fn put_id(out: &mut Vec<u8>, id: DeviceId) {
+        out.extend_from_slice(&id.0.to_be_bytes());
+    }
+
+    fn read_id(body: &[u8]) -> DeviceId {
+        let mut bytes = [0u8; ID_LEN];
+        bytes.copy_from_slice(&body[..ID_LEN]);
+        DeviceId(u64::from_be_bytes(bytes))
+    }
+
+    impl Frame {
+        fn kind(&self) -> u8 {
+            match self {
+                Frame::Send { .. } => KIND_SEND,
+                Frame::Deliver { .. } => KIND_DELIVER,
+                Frame::Refused { .. } => KIND_REFUSED,
+                Frame::KeepAlive => KIND_KEEPALIVE,
+            }
+        }
+
+        /// Appends the frame's bytes to `out`. A payload that is empty or
+        /// larger than [`MAX_PAYLOAD`] is refused and nothing is written.
+        pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
+            let body_len = match self {
+                Frame::Send { payload, .. } | Frame::Deliver { payload, .. } => {
+                    if payload.len() > MAX_PAYLOAD {
+                        return Err(FrameError::TooLarge(ID_LEN + payload.len()));
+                    }
+                    if payload.is_empty() {
+                        return Err(FrameError::BadLength {
+                            kind: self.kind(),
+                            length: ID_LEN,
+                        });
+                    }
+                    ID_LEN + payload.len()
+                }
+                Frame::Refused { .. } => ID_LEN + 1,
+                Frame::KeepAlive => 0,
+            };
+            out.push(self.kind());
+            // Fits: body_len <= MAX_BODY < u16::MAX.
+            out.extend_from_slice(&(body_len as u16).to_be_bytes());
+            match self {
+                Frame::Send { to: id, payload } | Frame::Deliver { from: id, payload } => {
+                    put_id(out, *id);
+                    out.extend_from_slice(payload);
+                }
+                Frame::Refused { to, reason } => {
+                    put_id(out, *to);
+                    out.push(reason.byte());
+                }
+                Frame::KeepAlive => {}
+            }
+            Ok(())
+        }
+
+        /// The frame's bytes.
+        pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
+            let mut out = Vec::new();
+            self.encode_into(&mut out)?;
+            Ok(out)
+        }
+    }
+
+    /// Checks a header: is `length` right for `kind`? Done before the body
+    /// arrives, so an oversize or unknown frame is refused at once.
+    fn check_header(kind: u8, length: usize) -> Result<(), FrameError> {
+        let ok = match kind {
+            KIND_SEND | KIND_DELIVER => {
+                if length > MAX_BODY {
+                    return Err(FrameError::TooLarge(length));
+                }
+                length > ID_LEN
+            }
+            KIND_REFUSED => length == ID_LEN + 1,
+            KIND_KEEPALIVE => length == 0,
+            other => return Err(FrameError::UnknownKind(other)),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(FrameError::BadLength { kind, length })
+        }
+    }
+
+    /// Decodes the first frame in `buf`: `Ok(None)` when more bytes are
+    /// needed, else the frame and how many bytes it used.
+    pub fn decode(buf: &[u8]) -> Result<Option<(Frame, usize)>, FrameError> {
+        if buf.len() < HEADER_LEN {
+            return Ok(None);
+        }
+        let kind = buf[0];
+        let length = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+        check_header(kind, length)?;
+        let total = HEADER_LEN + length;
+        if buf.len() < total {
+            return Ok(None);
+        }
+        let body = &buf[HEADER_LEN..total];
+        let frame = match kind {
+            KIND_SEND => Frame::Send {
+                to: read_id(body),
+                payload: body[ID_LEN..].to_vec(),
+            },
+            KIND_DELIVER => Frame::Deliver {
+                from: read_id(body),
+                payload: body[ID_LEN..].to_vec(),
+            },
+            KIND_REFUSED => Frame::Refused {
+                to: read_id(body),
+                reason: RefuseReason::from_byte(body[ID_LEN])
+                    .ok_or(FrameError::BadReason(body[ID_LEN]))?,
+            },
+            _ => Frame::KeepAlive,
+        };
+        Ok(Some((frame, total)))
+    }
+
+    /// Collects bytes from a stream and cuts them into frames. Holds at
+    /// most one partial frame (header checked first), so a peer cannot
+    /// make it buffer more than [`MAX_FRAME`] bytes plus one read.
+    #[derive(Debug, Default)]
+    pub struct FrameReader {
+        buf: Vec<u8>,
+    }
+
+    impl FrameReader {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Adds bytes read from the connection.
+        pub fn push(&mut self, bytes: &[u8]) {
+            self.buf.extend_from_slice(bytes);
+        }
+
+        /// The next complete frame, if there is one. After an error the
+        /// connection must be closed.
+        pub fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
+            match decode(&self.buf)? {
+                Some((frame, used)) => {
+                    self.buf.drain(..used);
+                    Ok(Some(frame))
+                }
+                None => Ok(None),
+            }
+        }
+
+        /// Bytes waiting for the rest of their frame.
+        pub fn pending(&self) -> usize {
+            self.buf.len()
+        }
+    }
+
+    /// May `from` send WireGuard datagrams to `to` through the relay? Only
+    /// when each may see the other ([`permissions::may_see`]), that is
+    /// when they could have a tunnel at all: owner devices with each
+    /// other, a guest with the owner devices it has ports on. Never a
+    /// guest with another guest, never a device with itself.
+    pub fn may_relay(from: &Device, to: &Device) -> bool {
+        permissions::may_see(from, to) && permissions::may_see(to, from)
+    }
+
+    /// True when the request headers ask for this relay protocol:
+    /// `Connection` lists `upgrade` and `Upgrade` is [`UPGRADE`] (case
+    /// does not matter).
+    pub fn is_upgrade_request(connection: Option<&str>, upgrade: Option<&str>) -> bool {
+        let connection_ok = connection.is_some_and(|c| {
+            c.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let upgrade_ok = upgrade.is_some_and(|u| u.trim().eq_ignore_ascii_case(UPGRADE));
+        connection_ok && upgrade_ok
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::device::Role;
+        use crate::identity::PublicKey;
+        use std::net::Ipv4Addr;
+
+        fn send(to: u64, len: usize) -> Frame {
+            Frame::Send {
+                to: DeviceId(to),
+                payload: (0..len).map(|i| i as u8).collect(),
+            }
+        }
+
+        #[test]
+        fn every_frame_round_trips() {
+            let frames = [
+                send(2, 1),
+                send(u64::MAX, MAX_PAYLOAD),
+                Frame::Deliver {
+                    from: DeviceId(7),
+                    payload: vec![4; 148],
+                },
+                Frame::Refused {
+                    to: DeviceId(3),
+                    reason: RefuseReason::NotAllowed,
+                },
+                Frame::Refused {
+                    to: DeviceId(3),
+                    reason: RefuseReason::Offline,
+                },
+                Frame::KeepAlive,
+            ];
+            for frame in frames {
+                let bytes = frame.encode().unwrap();
+                assert!(bytes.len() <= MAX_FRAME);
+                assert_eq!(decode(&bytes), Ok(Some((frame.clone(), bytes.len()))));
+            }
+        }
+
+        #[test]
+        fn wire_layout_is_kind_length_id_payload() {
+            assert_eq!(
+                send(0x0102, 2).encode().unwrap(),
+                [1, 0, 10, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1]
+            );
+            assert_eq!(Frame::KeepAlive.encode().unwrap(), [4, 0, 0]);
+            assert_eq!(
+                Frame::Refused {
+                    to: DeviceId(9),
+                    reason: RefuseReason::Offline
+                }
+                .encode()
+                .unwrap(),
+                [3, 0, 9, 0, 0, 0, 0, 0, 0, 0, 9, 2]
+            );
+        }
+
+        #[test]
+        fn partial_frames_wait_for_more_bytes() {
+            let bytes = send(2, 100).encode().unwrap();
+            for cut in [0, 1, 2, 3, 10, bytes.len() - 1] {
+                assert_eq!(decode(&bytes[..cut]), Ok(None), "cut at {cut}");
+            }
+            // Two frames back to back, fed one byte at a time.
+            let mut stream = bytes.clone();
+            Frame::KeepAlive.encode_into(&mut stream).unwrap();
+            let mut reader = FrameReader::new();
+            let mut got = Vec::new();
+            for b in &stream {
+                reader.push(std::slice::from_ref(b));
+                while let Some(frame) = reader.next_frame().unwrap() {
+                    got.push(frame);
+                }
+            }
+            assert_eq!(got, [send(2, 100), Frame::KeepAlive]);
+            assert_eq!(reader.pending(), 0);
+        }
+
+        #[test]
+        fn oversize_frames_are_refused_from_the_header_alone() {
+            let too_big = (MAX_BODY + 1) as u16;
+            let header = [1, (too_big >> 8) as u8, too_big as u8];
+            assert_eq!(decode(&header), Err(FrameError::TooLarge(MAX_BODY + 1)));
+            assert_eq!(decode(&[2, 0xff, 0xff]), Err(FrameError::TooLarge(0xffff)));
+            assert_eq!(
+                send(1, MAX_PAYLOAD + 1).encode(),
+                Err(FrameError::TooLarge(MAX_BODY + 1))
+            );
+            let mut reader = FrameReader::new();
+            reader.push(&header);
+            assert!(reader.next_frame().is_err());
+        }
+
+        #[test]
+        fn malformed_frames_are_errors() {
+            assert_eq!(decode(&[0, 0, 0]), Err(FrameError::UnknownKind(0)));
+            assert_eq!(decode(&[99, 0, 0]), Err(FrameError::UnknownKind(99)));
+            // Send without a payload, or shorter than a device id.
+            assert_eq!(
+                decode(&[1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]),
+                Err(FrameError::BadLength { kind: 1, length: 8 })
+            );
+            assert_eq!(
+                decode(&[2, 0, 3, 1, 2, 3]),
+                Err(FrameError::BadLength { kind: 2, length: 3 })
+            );
+            // KeepAlive with a body, Refused of the wrong size or reason.
+            assert_eq!(
+                decode(&[4, 0, 1, 0]),
+                Err(FrameError::BadLength { kind: 4, length: 1 })
+            );
+            assert_eq!(
+                decode(&[3, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1]),
+                Err(FrameError::BadLength { kind: 3, length: 8 })
+            );
+            assert_eq!(
+                decode(&[3, 0, 9, 0, 0, 0, 0, 0, 0, 0, 1, 7]),
+                Err(FrameError::BadReason(7))
+            );
+            assert!(send(1, 0).encode().is_err());
+            assert!(FrameError::UnknownKind(9).to_string().contains('9'));
+        }
+
+        fn device(id: u64, role: Role) -> Device {
+            Device {
+                id: DeviceId(id),
+                name: format!("device {id}"),
+                public_key: PublicKey::from_bytes([id as u8; 32]),
+                vip: Ipv4Addr::new(100, 64, 0, id as u8),
+                role,
+            }
+        }
+
+        #[test]
+        fn relaying_follows_who_may_see_whom_both_ways() {
+            let pc = device(1, Role::Owner);
+            let laptop = device(2, Role::Owner);
+            let friend = device(3, Role::guest([(DeviceId(1), [25565])]));
+            let other_friend = device(4, Role::guest([(DeviceId(1), [25565])]));
+            let empty = device(5, Role::guest([(DeviceId(2), [])]));
+
+            assert!(may_relay(&pc, &laptop) && may_relay(&laptop, &pc));
+            // A guest only with the owner devices it has ports on.
+            assert!(may_relay(&friend, &pc) && may_relay(&pc, &friend));
+            assert!(!may_relay(&friend, &laptop));
+            // The laptop sees the friend, but the friend may not see it.
+            assert!(!may_relay(&laptop, &friend));
+            // Never guest to guest, never to itself, never without ports.
+            assert!(!may_relay(&friend, &other_friend));
+            assert!(!may_relay(&pc, &pc));
+            assert!(!may_relay(&empty, &laptop) && !may_relay(&laptop, &empty));
+        }
+
+        #[test]
+        fn upgrade_headers() {
+            assert!(is_upgrade_request(Some("Upgrade"), Some(UPGRADE)));
+            assert!(is_upgrade_request(
+                Some("keep-alive, upgrade"),
+                Some(" ARCADIA-RELAY/1 ")
+            ));
+            assert!(!is_upgrade_request(Some("close"), Some(UPGRADE)));
+            assert!(!is_upgrade_request(Some("upgrade"), Some("websocket")));
+            assert!(!is_upgrade_request(
+                Some("upgrade"),
+                Some("arcadia-relay/2")
+            ));
+            assert!(!is_upgrade_request(None, Some(UPGRADE)));
+            assert!(!is_upgrade_request(Some("upgrade"), None));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -573,6 +1058,7 @@ mod tests {
             ErrorCode::NotFound,
             ErrorCode::PublicKeyTaken,
             ErrorCode::AddressSpaceFull,
+            ErrorCode::UpgradeRequired,
             ErrorCode::Internal,
         ];
         for code in all {
@@ -585,6 +1071,7 @@ mod tests {
         assert_eq!(ErrorCode::InviteUsed.status(), 403);
         assert_eq!(ErrorCode::PublicKeyTaken.status(), 409);
         assert_eq!(ErrorCode::AddressSpaceFull.status(), 503);
+        assert_eq!(ErrorCode::UpgradeRequired.status(), 426);
         let newer: ErrorResponse =
             serde_json::from_value(json!({"error": "rate_limited"})).unwrap();
         assert_eq!(newer.error, ErrorCode::Unknown);

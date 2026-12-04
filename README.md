@@ -25,7 +25,11 @@ It needs an administrator terminal and `wintun.dll` (from
 
 `ArcadiaNexus.exe` (headless for now) joins the network through the
 coordinator with a one-time invite and keeps WireGuard tunnels to the
-other devices in sync (direct paths; the relay comes later):
+other devices in sync. Each peer is reached directly over UDP when
+possible; when two devices cannot reach each other (both behind NAT),
+their already-encrypted traffic goes through the relay inside the
+coordinator, on the same TCP port 8443. `status` shows `direct` or
+`relay` per peer:
 
 ```
 ArcadiaNexus.exe join --coordinator example.duckdns.org:8443 --fingerprint <sha256> --invite <token> --name Laptop
@@ -36,7 +40,9 @@ ArcadiaNexus.exe status
 The device's private key and secret stay in
 `%ProgramData%\Arcadia Nexus\Agent` (`--data-dir` to change it), readable
 only by you, administrators and SYSTEM. Details and the two-network test:
-[docs/ONBOARDING.md, section 6.2](docs/ONBOARDING.md#62-agent-across-two-networks-p1-04-coordinator--direct-path).
+[docs/ONBOARDING.md, section 6.2](docs/ONBOARDING.md#62-agent-across-two-networks-p1-04-coordinator--direct-path);
+two devices away from home through the relay:
+[section 6.3](docs/ONBOARDING.md#63-two-devices-away-from-home-through-the-relay-p1-05).
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.

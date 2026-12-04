@@ -460,6 +460,7 @@ mod tests {
             public_key: PrivateKey::from_bytes([n; 32]).public_key(),
             virtual_ip: Ipv4Addr::new(100, 64, 0, n),
             endpoint: Some(format!("203.0.113.{n}:41641").parse().unwrap()),
+            path: None,
         }
     }
 
@@ -504,6 +505,7 @@ mod tests {
             last_handshake: Some(Duration::from_secs(10)),
             tx_bytes: 0,
             rx_bytes: 0,
+            path: nexus_net::PathKind::Direct,
         }];
         file.handshakes(&status, 1100);
         assert_eq!(file.peers[0].last_handshake, Some(1090));

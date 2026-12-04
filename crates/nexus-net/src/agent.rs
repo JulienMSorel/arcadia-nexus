@@ -1,13 +1,16 @@
 //! The agent loop: keeps this device's WireGuard peers in step with the
 //! coordinator. Every `sync_interval_secs` it fetches the peers it may
 //! see, applies the difference to the running [`Engine`] and reports its
-//! own endpoint. Direct paths only for now (the relay is P1-05).
+//! own endpoint. Every coordinator peer may also be reached through the
+//! coordinator's relay ([`crate::path`] decides per peer, the
+//! [`Agent::relay_client`] carries the datagrams); each sync records the
+//! current path of every peer in [`KnownPeer::path`] for `status`.
 //!
 //! The decisions are pure functions with unit tests ([`desired_peers`],
 //! [`endpoint_from_advertised`], [`endpoint_from_whoami`],
-//! [`retry_delay`]); [`Agent`] is the thin I/O around them. When the
-//! coordinator cannot be reached, the tunnels keep running with the last
-//! known peers and the agent retries with a growing delay.
+//! [`retry_delay`], [`with_paths`]); [`Agent`] is the thin I/O around
+//! them. When the coordinator cannot be reached, the tunnels keep running
+//! with the last known peers and the agent retries with a growing delay.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -23,8 +26,10 @@ use nexus_core::proto;
 use serde::{Deserialize, Serialize};
 
 use crate::coord_client::{split_host_port, CoordClient, CoordError, Secret};
-use crate::engine::{Engine, Output, PeerSpec};
+use crate::engine::{Engine, Output, PeerSpec, PeerStatus};
+use crate::path::PathKind;
 use crate::peer_sync::{diff, PeerChange};
+use crate::relay_client::{RelayClient, RelayInbound};
 
 /// Keepalive for every coordinator peer: keeps NAT mappings open and
 /// brings tunnels up without waiting for traffic.
@@ -78,15 +83,21 @@ pub struct KnownPeer {
     pub public_key: PublicKey,
     pub virtual_ip: Ipv4Addr,
     pub endpoint: Option<SocketAddr>,
+    /// How the tunnel reached the peer at the last sync (direct or
+    /// relay); `None` before the first one. Not from the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathKind>,
 }
 
 impl KnownPeer {
+    /// The peer for the engine: keepalive on, and the relay allowed.
     pub fn spec(&self) -> PeerSpec {
         PeerSpec {
             public_key: self.public_key,
             address: self.virtual_ip,
             endpoint: self.endpoint,
             persistent_keepalive: Some(KEEPALIVE_SECS),
+            device_id: Some(self.device_id),
         }
     }
 }
@@ -143,9 +154,19 @@ pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[proto::Peer
             public_key: p.public_key,
             virtual_ip: p.virtual_ip,
             endpoint: p.endpoint.and_then(usable_endpoint),
+            path: None,
         });
     }
     desired
+}
+
+/// Copies each peer's current path from the engine's status (by key).
+pub fn with_paths(peers: &mut [KnownPeer], status: &[PeerStatus]) {
+    let paths: HashMap<PublicKey, PathKind> =
+        status.iter().map(|s| (s.public_key, s.path)).collect();
+    for p in peers {
+        p.path = paths.get(&p.public_key).copied();
+    }
 }
 
 /// Why this device has no endpoint to report.
@@ -375,6 +396,13 @@ impl Agent {
         &self.settings
     }
 
+    /// A relay client for this device (same coordinator, pinned
+    /// certificate and secret) and the receiver of what comes back
+    /// through it. It connects only when the first datagram needs it.
+    pub fn relay_client(&self) -> (RelayClient, std::sync::mpsc::Receiver<RelayInbound>) {
+        RelayClient::new(self.client.clone(), self.identity.secret.clone())
+    }
+
     /// The peers as last heard from the coordinator (or the cache).
     pub fn known_peers(&self) -> &[KnownPeer] {
         &self.known
@@ -390,12 +418,14 @@ impl Agent {
             Err(e) => return (Output::default(), events, Err(e)),
         };
         let own_key = self.identity.private_key.public_key();
-        let desired = desired_peers(&own_key, self.identity.virtual_ip, &answer.peers);
+        let mut desired = desired_peers(&own_key, self.identity.virtual_ip, &answer.peers);
         let output = {
             let mut engine = lock(&self.engine);
             let changes = diff(&engine.announced_peers(), &desired.specs());
             events.extend(change_events(&changes, &self.known, &desired.peers));
-            engine.apply_changes(&changes)
+            let output = engine.apply_changes(&changes);
+            with_paths(&mut desired.peers, &engine.status());
+            output
         };
         if desired.skipped > 0 {
             events.push(AgentEvent::PeersSkipped(desired.skipped));
@@ -718,6 +748,35 @@ mod tests {
         assert!(json.contains(&key(2).to_base64()));
         let back: Vec<KnownPeer> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, peers);
+        // No path yet: not written, so files of older versions still match.
+        assert!(!json.contains("path"));
+    }
+
+    #[test]
+    fn known_peers_carry_the_engines_path() {
+        let mut peers = desired_peers(
+            &key(1),
+            ME,
+            &[api(2, Some("203.0.113.2:41641")), api(3, None)],
+        )
+        .peers;
+        assert_eq!(peers[0].spec().device_id, Some(DeviceId(2)));
+        let status = |n: u8, path| PeerStatus {
+            public_key: key(n),
+            address: Ipv4Addr::new(100, 64, 0, n),
+            endpoint: None,
+            last_handshake: None,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            path,
+        };
+        with_paths(&mut peers, &[status(3, PathKind::Relay)]);
+        assert_eq!(peers[0].path, None, "not in the engine");
+        assert_eq!(peers[1].path, Some(PathKind::Relay));
+        let json = serde_json::to_value(&peers[1]).unwrap();
+        assert_eq!(json["path"], "relay");
+        let back: KnownPeer = serde_json::from_value(json).unwrap();
+        assert_eq!(back.path, Some(PathKind::Relay));
     }
 
     #[test]

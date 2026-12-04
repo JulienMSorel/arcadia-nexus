@@ -1,5 +1,5 @@
-//! What the admin commands print: the `devices` table and the summary of a
-//! guest invite. Pure: texts in, text out.
+//! What the admin commands print: the `devices` table, the summary of a
+//! guest invite and the relay lines of `serve`. Pure: texts in, text out.
 
 use std::net::Ipv4Addr;
 
@@ -8,6 +8,7 @@ use nexus_core::proto::DeviceRecord;
 
 use crate::api;
 use crate::i18n::Texts;
+use crate::relay::{CloseReason, RelayEvent, IDLE_TIMEOUT};
 
 fn find(devices: &[DeviceRecord], id: DeviceId) -> Option<&DeviceRecord> {
     devices.iter().find(|d| d.device_id == id)
@@ -115,11 +116,62 @@ pub fn guest_invite_lines(
     lines
 }
 
+/// Why a relay connection ended, in words.
+fn close_reason(t: &Texts, reason: &CloseReason) -> String {
+    match reason {
+        CloseReason::Closed => t.t("coord.relay.reason.closed"),
+        CloseReason::Replaced => t.t("coord.relay.reason.replaced"),
+        CloseReason::Idle => t.tf(
+            "coord.relay.reason.idle",
+            &[("secs", &IDLE_TIMEOUT.as_secs().to_string())],
+        ),
+        CloseReason::Removed => t.t("coord.relay.reason.removed"),
+        CloseReason::Unexpected => t.t("coord.relay.reason.unexpected"),
+        CloseReason::Malformed(e) => t.tf(
+            "coord.relay.reason.malformed",
+            &[("detail", &e.to_string())],
+        ),
+        CloseReason::Io(e) => t.tf("coord.relay.reason.io", &[("detail", e)]),
+    }
+}
+
+/// The line `serve` prints for a relay event (device ids and names only,
+/// never addresses).
+pub fn relay_line(t: &Texts, event: &RelayEvent) -> String {
+    match event {
+        RelayEvent::Connected { device, name } => t.tf(
+            "coord.relay.connected",
+            &[("name", name), ("id", &device.to_string())],
+        ),
+        RelayEvent::Disconnected {
+            device,
+            name,
+            reason,
+        } => t.tf(
+            "coord.relay.disconnected",
+            &[
+                ("name", name),
+                ("id", &device.to_string()),
+                ("detail", &close_reason(t, reason)),
+            ],
+        ),
+        RelayEvent::NotAllowed { device, name, to } => t.tf(
+            "coord.relay.not_allowed",
+            &[
+                ("name", name),
+                ("id", &device.to_string()),
+                ("to", &to.to_string()),
+            ],
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::i18n::Lang;
     use nexus_core::identity::PublicKey;
+    use nexus_core::proto::relay::FrameError;
 
     fn record(id: u64, name: &str, role: Role) -> DeviceRecord {
         DeviceRecord {
@@ -199,5 +251,50 @@ mod tests {
         assert!(lines[1].contains("100.64.0.1"));
         assert!(lines[1].contains("25565,25566"));
         assert!(lines[2].contains("Laptop #2"));
+    }
+
+    #[test]
+    fn relay_lines_name_the_device_in_both_languages() {
+        let connected = RelayEvent::Connected {
+            device: DeviceId(2),
+            name: "Laptop".into(),
+        };
+        let gone = RelayEvent::Disconnected {
+            device: DeviceId(2),
+            name: "Laptop".into(),
+            reason: CloseReason::Replaced,
+        };
+        let refused = RelayEvent::NotAllowed {
+            device: DeviceId(3),
+            name: "Friend".into(),
+            to: DeviceId(2),
+        };
+        let en = Texts::new(Lang::En);
+        assert_eq!(
+            relay_line(&en, &connected),
+            "Relay: Laptop (device #2) connected."
+        );
+        assert!(relay_line(&en, &gone).contains("replaced"));
+        assert!(relay_line(&en, &refused).contains("#2"));
+        let es = Texts::new(Lang::Es);
+        for event in [connected, gone, refused] {
+            let line = relay_line(&es, &event);
+            assert!(line.starts_with("Relay: ") && !line.contains('{'), "{line}");
+        }
+        for reason in [
+            CloseReason::Closed,
+            CloseReason::Replaced,
+            CloseReason::Idle,
+            CloseReason::Removed,
+            CloseReason::Unexpected,
+            CloseReason::Malformed(FrameError::UnknownKind(7)),
+            CloseReason::Io("reset".into()),
+        ] {
+            for t in [&en, &es] {
+                let text = close_reason(t, &reason);
+                assert!(!text.contains('{') && !text.starts_with("coord."), "{text}");
+            }
+        }
+        assert!(close_reason(&es, &CloseReason::Idle).contains("90"));
     }
 }

@@ -23,7 +23,7 @@ Arcadia Nexus joins your devices in one private network from any network
 ```
             Greg's PC (ports forwarded, example.duckdns.org)
   +------------------------------------------------------------+
-  | ArcadiaNexusCoord.exe: coordinator API (TCP) + relay (UDP)  |
+  | ArcadiaNexusCoord.exe: coordinator API + relay (TCP 8443)   |
   | ArcadiaNexus.exe: agent (service) + window + tray           |
   | Minecraft :25565, shared folders                            |
   +------------------------------------------------------------+
@@ -37,8 +37,9 @@ Arcadia Nexus joins your devices in one private network from any network
   name, owner or guest, last endpoint) and permissions; hands each device
   the list of peers it may see; answers "what is my public address"
   (STUN-like); never sees user data.
-- **Relay** (`nexus-coord`, same binary): forwards already-encrypted
-  WireGuard packets between two devices that cannot reach each other.
+- **Relay** (`nexus-coord`, same binary, same TLS port 8443): forwards
+  already-encrypted WireGuard packets between two devices that cannot
+  reach each other directly (DERP-style, over TCP).
 - **Agent** (`nexus-net` inside `nexus-app`): creates the wintun adapter,
   runs WireGuard (boringtun), keeps peers in sync with the coordinator,
   tries direct paths first, falls back to the relay.
@@ -49,8 +50,8 @@ Arcadia Nexus joins your devices in one private network from any network
 
 | Port | Protocol | What |
 |------|----------|------|
-| 41641 | UDP | WireGuard on every device; relay on the PC |
-| 8443 | TCP | Coordinator API (TLS) on the PC |
+| 41641 | UDP | WireGuard on every device (direct paths only; never the relay) |
+| 8443 | TCP | Coordinator API and relay (TLS, `/v1/relay`) on the PC |
 
 Only the PC forwards these two ports on the router. The coordinator keeps
 a DuckDNS name pointed at the PC's public IP and checks from outside that
@@ -70,8 +71,8 @@ private key never leaves it.
 | Crate | Kind | Holds |
 |-------|------|-------|
 | `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
-| `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync, direct paths), static test-config tunnel (section 6.1); later hole punching and the relay client |
-| `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay, DuckDNS updater, outside port check |
+| `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, static test-config tunnel (section 6.1); later hole punching |
+| `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
 | `nexus-ports` | lib | per-guest port sharing, Minecraft server status |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
@@ -79,7 +80,7 @@ private key never leaves it.
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
-### `nexus-coord` (coordinator API, P1-02, P1-08)
+### `nexus-coord` (coordinator API, P1-02, P1-08; relay, P1-05)
 
 Library + binary (`nexus-coord.exe`, deployed as `ArcadiaNexusCoord.exe`).
 Wire types, roles and who-sees-whom come from `nexus-core` (`proto`,
@@ -88,10 +89,13 @@ modules with unit tests: `api` (coordinator-only checks: device name,
 reported endpoint, port lists), `token` (invite tokens, device secrets,
 SHA-256 hashes, fingerprints), `cli` (command line), `console` (the
 `devices` table and invite summary), `i18n` (console texts from
-`i18n/*.json`, keys `coord.*`, embedded at build time). I/O: `store`
-(SQLite via rusqlite, bundled), `tls` (self-signed certificate via
-rcgen, rustls with *ring*, pinned client config), `server` (axum +
-axum-server).
+`i18n/*.json`, keys `coord.*`, embedded at build time; `relay_line`
+prints relay connections), `relay` (pure: who a connection may relay
+to, refusal rate limit, the hub of live connections; I/O: one task pair
+per relay connection). I/O: `store` (SQLite via rusqlite, bundled),
+`tls` (self-signed certificate via rcgen, rustls with *ring*, pinned
+client config), `server` (axum + axum-server, HTTP/1.1 only, with
+upgrades for the relay).
 
 ```
 ArcadiaNexusCoord.exe serve [--port 8443 | --listen 0.0.0.0:8443] [--data-dir DIR] [--lang en|es]
@@ -138,6 +142,7 @@ ArcadiaNexusCoord.exe fingerprint
 | GET | `/v1/peers` | bearer | - | `{me: {device_id, name, public_key, virtual_ip, role, endpoint, endpoint_updated}, peers: [{...same fields..., reach}]}` |
 | PUT | `/v1/endpoint` | bearer | `{endpoint: "ip:port"}` | 204 |
 | GET | `/v1/whoami` | bearer | - | `{device_id, address}` (TCP source as seen) |
+| GET | `/v1/relay` | bearer | `Connection: Upgrade`, `Upgrade: arcadia-relay/1` | `101`, then relay frames (below) |
 
   Bearer = `Authorization: Bearer <secret>` from register. `role` is
   `{"kind": "owner"}` or `{"kind": "guest", "access": [{"device": 1,
@@ -150,14 +155,40 @@ ArcadiaNexusCoord.exe fingerprint
   `bad_json`, `invalid_invite`, `invalid_public_key`, `invalid_name`,
   `invalid_endpoint` (400), `unauthorized` (401), `invite_unknown`,
   `invite_used` (403), `not_found` (404), `public_key_taken` (409),
+  `upgrade_required` (426, `/v1/relay` without the upgrade headers),
   `address_space_full` (503), `internal` (500); clients read codes they
   do not know as `unknown`.
+- **Relay** (`/v1/relay`, types and codec in `nexus_core::proto::relay`):
+  one long-lived connection per device on the same TLS port; after the
+  `101` the stream carries frames `kind (u8) | length (u16, big endian) |
+  body`. Device to coordinator: `1 Send {to: u64, payload}` and
+  `4 KeepAlive` (empty, answered with a keepalive). Coordinator to
+  device: `2 Deliver {from: u64, payload}` and `3 Refused {to: u64,
+  reason: u8}` (1 not allowed, 2 offline; at most one per target per
+  5 s). Payload 1..=2048 bytes: a WireGuard datagram, already encrypted
+  end to end (rule 2: the coordinator only copies bytes). A device may
+  relay only to a device it may see and that may see it
+  (`proto::relay::may_relay`): owners to every device, a guest only to
+  owner devices it has ports on; the list is refreshed every 30 s (and
+  on a miss after 5 s), so a new device works within seconds. Each
+  connection has a 256-frame queue; frames beyond it are dropped (like
+  UDP). A new connection of the same device replaces the old one; 90 s
+  without a frame closes it; a malformed, oversized, unknown or
+  wrong-direction frame closes it. The console prints `Relay: PC (#1)
+  connected.` and why a connection closed; never payloads or addresses.
+  A plain HTTP upgrade on the existing TLS port was chosen over a new
+  port or WebSocket: no extra port to forward, no extra dependency, and
+  TCP 8443 already passes every NAT and firewall the API passes.
 - **Tests**: `cargo test -p nexus-coord`; `tests/api.rs` runs the real
   HTTPS server on `127.0.0.1:0` with a temporary data folder and a
   fingerprint-pinning client: guest with 25565 on the PC gets only the
   PC, guest with ports on both owner devices gets both, a version 1
   database upgrades, and `invite`/`devices` run as the real binary
-  (unknown or guest `--device` refused).
+  (unknown or guest `--device` refused). `tests/relay.rs` runs the relay
+  over real TLS: authorization and `426`, two owners exchanging frames
+  byte for byte, keepalive answers, guest permissions, offline targets
+  and a device registered after the connection, malformed frames, and
+  a replaced connection.
 
 ### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
 
@@ -193,9 +224,24 @@ ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
   wrong; the other side then learns the real one from the first
   authenticated packet (roaming), and a later coordinator report does not
   override an endpoint with a live session ("the path that works wins").
-- **Direct paths only** for now; the relay is P1-05. A laptop behind a
-  phone hotspot (carrier NAT) reaches the PC because the PC's UDP port is
-  forwarded and the laptop calls first.
+- **Direct or relay, per peer** (P1-05). A laptop behind a phone hotspot
+  (carrier NAT) reaches the PC directly because the PC's UDP port is
+  forwarded and the laptop calls first. Two devices that are both behind
+  NATs (laptop and phone, each on a hotspot) cannot: then the traffic
+  goes through the relay on the PC (TCP 8443). Each peer starts
+  **direct** (or on the relay when no endpoint is known); when no direct
+  handshake or data arrives within 12 s, the peer moves to the **relay**
+  and a fresh handshake goes through it. Every 60 s a handshake is tried
+  over UDP again (probe); when the answer comes back over UDP the peer
+  moves back to direct. Answers always go back the way the packet came.
+  The relay connection opens only when the first datagram needs it,
+  keeps itself alive every 25 s and reconnects after 1, 2, 4 ... 60 s;
+  direct peers do not depend on it. Guests may relay only to owner
+  devices they have ports on; static test-config peers never use it.
+  `run` prints `<ip> is not reachable directly: using the relay ...`,
+  `... is reached directly again`, `Connected to the relay.` and
+  relay losses; the status lines and `status` show `direct` or `relay`
+  per peer (`status` shows the path of the last sync).
 - **Data folder** (`--data-dir`, else `%ProgramData%\Arcadia Nexus\Agent`,
   else `agent-data` next to the exe; never in the repo):
   `config.toml` (`nexus_core::config`, `defaults_version` 2 adds
@@ -215,8 +261,13 @@ SHA-256 fingerprint, no CA check; request and answer types are
 `nexus_core::proto`; pure HTTP request/response parsing), `agent`
 (pure: `desired_peers`, `endpoint_from_advertised`,
 `endpoint_from_whoami`, `retry_delay`; I/O: `Agent::step`/`run`),
+`path` (pure per-peer direct/relay state machine, `PathTiming`),
+`relay_client` (pure: upgrade request, `101` parsing, backoff; I/O:
+`RelayClient`, one TLS connection with a 512-datagram queue and a reader
+thread), `transport` (sends an engine `Output` over UDP or the relay),
 `notice` (what a running tunnel reports), `windows_tunnel` (adapter, UDP
-socket, timer, agent thread). Keys are `nexus_core::identity` keys.
+socket, relay inbound, timer, agent thread). Keys are
+`nexus_core::identity` keys.
 `nexus-app` modules: `cli`, `i18n` (`agent.*` keys embedded with
 `include_str!`), `console` (every printed sentence), `store` (data
 folder), `main` (glue).
@@ -227,7 +278,16 @@ endpoint rules, backoff, HTTP parsing, fingerprint pinning) and
 `127.0.0.1` with a temp folder, two owner invites, two agents' sync loop
 without the adapter; each ends up with the other (key, virtual IP,
 endpoint), then the two engines handshake over real UDP sockets on
-localhost and carry a ping. `cargo test -p nexus-app` covers the command
+localhost and carry a ping. `tests/relay_e2e.rs`: two owner devices
+whose advertised endpoints swallow every datagram try direct first,
+both move to the relay, handshake through the real coordinator and
+carry a ping each way; the next sync records `relay` for `status`; a
+guest with ports on the PC is refused (`not allowed`) towards the
+laptop and reaches the PC; a replaced relay connection reconnects with
+backoff. Unit tests cover the frame codec (`nexus-core`), the path
+state machine and the engine on the relay (switch, probe back, failed
+probe, relayed packets only from the peer's own device).
+`cargo test -p nexus-app` covers the command
 line, the data folder files, the config upgrade on load and every text
 in en and es.
 
@@ -352,8 +412,10 @@ If it does not work:
 
 The PC runs the coordinator and an agent at home; the laptop, on a phone
 hotspot (a different network, usually behind carrier NAT), joins with an
-invite and pings the PC's `100.64.0.x`. No relay yet (P1-05): this works
-because the PC's UDP port is forwarded and the laptop calls first.
+invite and pings the PC's `100.64.0.x`. This works directly (no relay)
+because the PC's UDP port is forwarded and the laptop calls first; the
+status lines show `direct`. Two devices that are both away from home go
+through the relay: section 6.3.
 
 Placeholders: `<public>` is the PC's public IPv4 or its DuckDNS name
 (written `example.duckdns.org` here); `<fp>` is the coordinator
@@ -436,13 +498,83 @@ If it does not work:
 
 | Symptom | Check |
 |---------|-------|
-| Laptop `join`: `cannot connect to <public>:8443` | coordinator running? TCP 8443 forward and firewall rule on the PC; is `<public>` the current public IP (DuckDNS updated)? Some ISPs put the home line behind carrier NAT too: then port forwarding cannot work (the relay, P1-05, will cover that). |
+| Laptop `join`: `cannot connect to <public>:8443` | coordinator running? TCP 8443 forward and firewall rule on the PC; is `<public>` the current public IP (DuckDNS updated)? Some ISPs put the home line behind carrier NAT too: then port forwarding cannot work, and neither can the relay (it runs on the same TCP 8443); only a coordinator on a VPS would help. |
 | `the coordinator's certificate does not match the fingerprint` | copy `<fp>` again from `ArcadiaNexusCoord.exe fingerprint` (colons and case do not matter) |
 | `this invite was already used` | one token per device; make a new one with `invite --role owner` |
 | PC: `The coordinator sees this device as 127.0.0.1 ...` | the PC joined without `--advertise`: set `advertised_endpoint = "<public>:41641"` in `%ProgramData%\Arcadia Nexus\Agent\config.toml` and restart `run` |
 | Laptop stays `waiting for handshake` | UDP 41641 forward and the PC's UDP firewall rule; the PC's `run` is up; the endpoint the laptop shows for PC is the public IP |
 | Tunnel up, ping times out | ping firewall rule on the pinged device; `Get-NetIPAddress -InterfaceAlias ArcadiaNexus` |
 | `wintun.dll not found at ...` / `could not create the network adapter` | DLL next to `ArcadiaNexus.exe` (step 2) / terminal not as administrator |
+
+### 6.3 Two devices away from home, through the relay (P1-05)
+
+The laptop and a second Windows device (another laptop or PC) are both
+**off the home network**, each behind its own NAT, so neither can reach
+the other directly. Their traffic goes through the relay inside
+`ArcadiaNexusCoord.exe` on the PC (TCP 8443, still end-to-end
+encrypted). Do section 6.2 first: same placeholders, same PC setup.
+
+1. **Build and deploy** on the PC:
+   `D:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref claude/P1-05-relay`.
+   Copy the new `ArcadiaNexus.exe` (plus `wintun.dll`) to the laptop and
+   to the second device, into `D:\Development\Arcadia Nexus` on each.
+2. **PC**: router forward **TCP 8443** (needed for the API and the relay;
+   UDP 41641 only matters for direct paths to the PC) and the firewall
+   rules of 6.2 step 4. Terminal 1 (admin): `.\ArcadiaNexusCoord.exe
+   serve`; expect `Listening on 0.0.0.0:8443 (HTTPS API and relay).`
+   Terminal 2 (admin): `.\ArcadiaNexus.exe run` (the PC joined in 6.2).
+   For the second device: `.\ArcadiaNexusCoord.exe invite --role owner`
+   and note `<token3>`.
+3. **Networks**: the laptop on phone hotspot A, the second device on a
+   different network: phone hotspot B or a friend's Wi-Fi. Both off the
+   home Wi-Fi. (On the same hotspot they may find each other directly.)
+4. **Firewall on the second device** (admin PowerShell): the UDP and
+   ping lines of 6.2 step 4.
+5. **Second device** (admin terminal, in its folder):
+   ```
+   .\ArcadiaNexus.exe join --coordinator <public>:8443 --fingerprint <fp> --invite <token3> --name Second
+   .\ArcadiaNexus.exe run
+   ```
+   Expect virtual IP `100.64.0.3` (or the next free one) and `Tunnel to
+   100.64.0.1 is up.` (the PC, directly).
+6. **Laptop**: `.\ArcadiaNexus.exe run` (admin). Within 15 s it prints
+   `Peer Second (100.64.0.3) added ...`.
+7. **Watch the switch**: within about 15 s after both see each other,
+   each prints `100.64.0.x is not reachable directly: using the relay
+   through the coordinator (TCP 8443). ...`, then `Connected to the
+   relay.` and `Tunnel to 100.64.0.x is up.` The coordinator (terminal 1)
+   prints `Relay: Laptop (device #2) connected.` and `Relay: Second
+   (device #3) connected.`
+8. **Ping** from the laptop (normal terminal): `ping 100.64.0.3`.
+   Replies = the relay works (expect higher latency than direct: the
+   packets go through the PC). And from the second device: `ping
+   100.64.0.2`.
+9. **Status**: wait for the next sync (15 s), then in an admin terminal
+   on the laptop: `.\ArcadiaNexus.exe status`. The peer line for the
+   second device shows `relay`, e.g. `  Second  100.64.0.3  <ip:port>
+   relay  last handshake: 5 s ago`; the PC shows `direct`. The running
+   agent's status lines show `(relay)` too.
+10. **Back to direct (optional)**: put both devices on the same home
+    Wi-Fi (or forward UDP 41641 to one of them). Within about a minute
+    the probe succeeds and each prints `100.64.0.x is reached directly
+    again (no relay).`
+11. **Relay loss (optional)**: stop the coordinator (Ctrl+C). The laptop
+    prints `Relay connection lost: ... Direct tunnels keep working; next
+    try in 1 s` (then 2, 4 ... 60 s). The ping to the second device stops;
+    a ping to the PC (`direct`) keeps working. Start `serve` again:
+    `Connected to the relay.` and the ping to the second device resumes.
+12. **Clean up** as in 6.2 step 11, on all three machines.
+
+If it does not work:
+
+| Symptom | Check |
+|---------|-------|
+| Both stay `direct` and `waiting for handshake` | wait 15 s after `Peer ... added`; the agent on both is this build (`BUILD-INFO.txt`) |
+| `Relay connection lost: cannot connect ...` | TCP 8443 forward and the PC's firewall rule; coordinator running |
+| `The relay refused to forward to device #N: this device may not reach it.` | one side is a guest without ports on the other device: guests relay only to owner devices they have ports on (by design) |
+| Coordinator: `Relay: ... may not send to device #N` | same as above |
+| Tunnel up through the relay, ping times out | ping firewall rule on the pinged device |
+| `status` shows `path unknown` | `run` has not synced since this build; wait 15 s |
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
