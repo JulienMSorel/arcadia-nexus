@@ -5,5 +5,9 @@
   "nav.files": "Archivos",
   "nav.screen": "Pantalla remota",
   "nav.invites": "Invitaciones",
-  "nav.settings": "Ajustes"
+  "nav.settings": "Ajustes",
+  "settings.theme": "Tema",
+  "theme.arcane": "Oro arcano",
+  "theme.graphite": "Grafito",
+  "theme.light": "Claro"
 }

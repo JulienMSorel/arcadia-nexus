@@ -5,5 +5,9 @@
   "nav.files": "Files",
   "nav.screen": "Remote screen",
   "nav.invites": "Invites",
-  "nav.settings": "Settings"
+  "nav.settings": "Settings",
+  "settings.theme": "Theme",
+  "theme.arcane": "Arcane gold",
+  "theme.graphite": "Graphite",
+  "theme.light": "Light"
 }

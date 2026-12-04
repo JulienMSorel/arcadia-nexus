@@ -22,4 +22,4 @@ Wave 1 can run in parallel (no shared crates). Wave 2 waits for it.
 | P1-04 | 2 | Agent loop: register, fetch peers, keep tunnels in sync, direct first | `nexus-net`, `nexus-app` (headless) | laptop on phone hotspot reaches the PC by virtual IP | P1-01..03 | todo |
 | P1-05 | 2 | Relay: forward between two devices that cannot connect directly | `nexus-coord`, `nexus-net` (relay client) | laptop and a second device both off-LAN reach each other through the PC | P1-04 | todo |
 | P1-06 | 2 | DuckDNS updater and outside port check | `nexus-coord` | status shows name, public IP and both ports open/closed | P1-02 | todo |
-| P1-07 | 3 | App shell in the chosen look: devices list, status, tray icon, Windows service install | `nexus-app`, `i18n` | matches the mockup Greg picked; en + es | look chosen, P1-04 | blocked (look) |
+| P1-07 | 3 | App shell: devices list, status, tray icon, Windows service install; three themes (Oro arcano default, Grafito, Claro) chosen in Settings and remembered | `nexus-app`, `i18n` | matches the three mockups; theme switch applies live; en + es | P1-04 | todo |

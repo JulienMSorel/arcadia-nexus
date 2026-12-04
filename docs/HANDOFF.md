@@ -26,7 +26,7 @@ Read this before starting any work, and update it when you finish one.
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
-| App look | **Open**: three mockups (Oro arcano, Grafito, Claro) waiting for Greg's pick |
+| App look | Three themes the user picks in Settings: **Oro arcano** (default; dark violet `#17131f`, gold `#e2b33c`, Cinzel titles, Inter text), **Grafito** (graphite `#121518`, steel blue `#5aa9e6`, Space Grotesk), **Claro** (white, vermilion `#e23d12`, Sofia Sans Condensed, Instrument Sans). Mockups: https://claude.ai/artifact/FPZ5ubjUyBPgnwHU8yr4Fv |
 
 ## 3. How Greg works
 

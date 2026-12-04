@@ -78,6 +78,10 @@ private key never leaves it.
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
+Themes (`nexus-app`): Oro arcano (default), Grafito, Claro, picked in
+Settings and stored in the app config. Colours and fonts are in
+HANDOFF section 2; all three must keep text contrast at 4.5:1.
+
 ## 6. Build and test
 
 Everything is built and tested on Greg's PC (see CLAUDE.md):
