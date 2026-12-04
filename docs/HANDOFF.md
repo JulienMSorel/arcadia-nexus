@@ -26,15 +26,21 @@ Read this before starting any work, and update it when you finish one.
   dependencies (rusqlite 0.43, rcgen 0.14, sha2 0.11, time) need Rust 1.89.
   The toolchain is `stable`, so builds work. Raising `rust-version` to
   1.89 is an open follow-up.
-- Known duplication, to remove in P1-04: `nexus-coord` (`api.rs`) and
-  `nexus-net` (`keys.rs`, `test_config.rs`) have their own key and role
-  types instead of `nexus-core`'s. They also use different versions of
-  `toml` and `base64`.
-- Decided 2026-12-04: guest ports are per owner device (section 2).
-  `nexus-core` already works this way; the coordinator follows in P1-08.
-- Next: Greg runs the P1-03 LAN ping test (ONBOARDING 6.1); then wave 2
-  (P1-04 agent loop, P1-08 coordinator on nexus-core types, then P1-06
-  DuckDNS and port check).
+- **P1-08 merged** (PR #6, 2026-12-04):
+  - The coordinator uses `nexus-core` types, including the new
+    `nexus_core::proto` for the `/v1` wire types.
+  - Guest ports are per owner device: `invite --role guest --device <id>
+    --ports 25565`. The new `devices` command lists the ids.
+  - Schema v2 migrates old global guest ports onto every owner device that
+    exists at upgrade time.
+- Known duplication, to remove in P1-04 (running): `nexus-net` still has its
+  own `keys.rs`. It also uses different versions of `toml` and `base64`
+  than `nexus-core`.
+- Next:
+  - Greg runs the P1-03 LAN ping test (ONBOARDING 6.1).
+  - P1-04 (agent loop) is finishing.
+  - Then P1-05 (relay) and P1-06 (DuckDNS and port check), both on
+    `nexus-coord`, so one after the other.
 
 ## 2. Decisions (grill, 2026-12-04)
 
