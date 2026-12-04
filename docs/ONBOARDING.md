@@ -68,7 +68,7 @@ private key never leaves it.
 
 | Crate | Kind | Holds |
 |-------|------|-------|
-| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), protocol types (later); no I/O |
+| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
 | `nexus-net` | lib | boringtun tunnels, wintun adapter, endpoint discovery, hole punching, relay client (now: static test-config tunnel, section 6.1) |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay, DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
@@ -78,23 +78,35 @@ private key never leaves it.
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
-### `nexus-coord` (coordinator API, P1-02)
+### `nexus-coord` (coordinator API, P1-02, P1-08)
 
 Library + binary (`nexus-coord.exe`, deployed as `ArcadiaNexusCoord.exe`).
-Pure modules with unit tests: `api` (wire types, roles, who sees whom,
-request validation), `token` (invite tokens, device secrets, SHA-256
-hashes, fingerprints), `cli` (command line), `i18n` (console texts from
+Wire types, roles and who-sees-whom come from `nexus-core` (`proto`,
+`device`, `identity`, `permissions`); nothing is duplicated here. Pure
+modules with unit tests: `api` (coordinator-only checks: device name,
+reported endpoint, port lists), `token` (invite tokens, device secrets,
+SHA-256 hashes, fingerprints), `cli` (command line), `console` (the
+`devices` table and invite summary), `i18n` (console texts from
 `i18n/*.json`, keys `coord.*`, embedded at build time). I/O: `store`
 (SQLite via rusqlite, bundled), `tls` (self-signed certificate via
 rcgen, rustls with *ring*, pinned client config), `server` (axum +
-axum-server). The wire types live here until they move to `nexus-core`.
+axum-server).
 
 ```
 ArcadiaNexusCoord.exe serve [--port 8443 | --listen 0.0.0.0:8443] [--data-dir DIR] [--lang en|es]
 ArcadiaNexusCoord.exe invite --role owner
-ArcadiaNexusCoord.exe invite --role guest --ports 25565
+ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565 [--device 3 --ports 8080,8081]
+ArcadiaNexusCoord.exe devices
 ArcadiaNexusCoord.exe fingerprint
 ```
+
+- **Guest invites** name each owner device with `--device <id>` and the
+  ports on it with the `--ports` right after; repeat the pair for more
+  devices. The ids come from `devices` (id, name, virtual IP, role,
+  access). An unknown id, a guest's id, `--ports` without `--device` or
+  `--device` without `--ports` is refused and nothing is written. A guest
+  with 25565 on the PC neither sees nor reaches the laptop (decision
+  2026-12-04).
 
 - **Data folder**: `--data-dir`, else `%ProgramData%\Arcadia Nexus\Coordinator`,
   else `coordinator-data` next to the exe. Holds `coordinator.db`,
@@ -103,30 +115,48 @@ ArcadiaNexusCoord.exe fingerprint
   fingerprint printed; clients pin it. Losing a lone file is an error,
   not a new certificate (that would break every pinned client).
 - **Language**: `--lang`, else `ARCADIA_NEXUS_LANG`, else the system locale.
-- **Database**: tables `devices`, `invites` (one-time, `used` flag),
-  `endpoints`; schema version in SQLite `user_version`, upgraded by the
-  `MIGRATIONS` list in `store.rs` (add entries, never edit old ones).
-  Invite tokens and device secrets are stored only as SHA-256 hashes.
-- **API** (JSON, HTTP/1.1 over TLS; errors are `{"error": "<code>"}`):
+- **Database**: tables `devices`, `guest_access` (guest, owner device,
+  ports), `invites` (one-time, `used` flag), `invite_access` (invite,
+  owner device, ports), `endpoints`; schema version in SQLite
+  `user_version`, upgraded by the `MIGRATIONS` list in `store.rs` (add
+  entries, never edit old ones). Invite tokens and device secrets are
+  stored only as SHA-256 hashes.
+  - **Version 1 -> 2** (P1-08, automatic on first start, no manual
+    step): version 1 kept one port list per guest for all owner devices.
+    Every guest, and every unused guest invite, keeps exactly those ports
+    on **every owner device registered at upgrade time**; owner devices
+    registered later get nothing for them (least access) until Greg makes
+    a new invite. The old `ports` columns are then dropped.
+- **API** (JSON, HTTP/1.1 over TLS; errors are `{"error": "<code>"}`;
+  types in `nexus_core::proto`):
 
 | Method | Path | Auth | Body | Answer |
 |--------|------|------|------|--------|
 | GET | `/v1/info` | none | - | `{service, version, api}` |
-| POST | `/v1/register` | invite | `{invite, public_key, name}` | `{device_id, virtual_ip, role, ports, secret}` |
-| GET | `/v1/peers` | bearer | - | `{me, peers: [{device_id, name, public_key, virtual_ip, role, ports, endpoint, endpoint_updated}]}` |
+| POST | `/v1/register` | invite | `{invite, public_key, name}` | `{device_id, virtual_ip, role, secret}` |
+| GET | `/v1/peers` | bearer | - | `{me: {device_id, name, public_key, virtual_ip, role, endpoint, endpoint_updated}, peers: [{...same fields..., reach}]}` |
 | PUT | `/v1/endpoint` | bearer | `{endpoint: "ip:port"}` | 204 |
 | GET | `/v1/whoami` | bearer | - | `{device_id, address}` (TCP source as seen) |
 
-  Bearer = `Authorization: Bearer <secret>` from register. Owner devices
-  see every other device; guests see only owner devices. `ports` on a
-  guest lists the ports it may reach. Error codes: `bad_json`,
-  `invalid_invite`, `invalid_public_key`, `invalid_name`,
+  Bearer = `Authorization: Bearer <secret>` from register. `role` is
+  `{"kind": "owner"}` or `{"kind": "guest", "access": [{"device": 1,
+  "ports": [25565]}]}` (ports per owner device). Owner devices see every
+  other device (with each guest's `role`, so they can enforce it); a
+  guest sees only the owner devices it has ports on, never other guests.
+  `reach` says what the caller may reach on that peer: `{"kind": "all"}`
+  (caller is an owner) or `{"kind": "ports", "ports": [25565]}`.
+  `endpoint` is `null` until the peer reports one. Error codes:
+  `bad_json`, `invalid_invite`, `invalid_public_key`, `invalid_name`,
   `invalid_endpoint` (400), `unauthorized` (401), `invite_unknown`,
   `invite_used` (403), `not_found` (404), `public_key_taken` (409),
-  `address_space_full` (503), `internal` (500).
+  `address_space_full` (503), `internal` (500); clients read codes they
+  do not know as `unknown`.
 - **Tests**: `cargo test -p nexus-coord`; `tests/api.rs` runs the real
   HTTPS server on `127.0.0.1:0` with a temporary data folder and a
-  fingerprint-pinning client.
+  fingerprint-pinning client: guest with 25565 on the PC gets only the
+  PC, guest with ports on both owner devices gets both, a version 1
+  database upgrades, and `invite`/`devices` run as the real binary
+  (unknown or guest `--device` refused).
 
 Themes (`nexus-app`): Oro arcano (default), Grafito, Claro, picked in
 Settings and stored in the app config. Colours and fonts are in

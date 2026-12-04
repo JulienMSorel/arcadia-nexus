@@ -3,11 +3,13 @@
 //! certificate fingerprint like the agent will.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
-use nexus_coord::api::Role;
-use nexus_coord::store::Store;
-use nexus_coord::{cli, server, tls};
+use nexus_coord::store::{self, Store};
+use nexus_coord::{cli, server, tls, token};
+use nexus_core::device::{DeviceId, Role};
+use nexus_core::identity::PublicKey;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -99,6 +101,12 @@ async fn call_pinned(
     Ok((status, json))
 }
 
+/// A device registered through the API.
+struct Dev {
+    id: DeviceId,
+    secret: String,
+}
+
 impl Coord {
     async fn call(
         &self,
@@ -116,6 +124,23 @@ impl Coord {
         let body = json!({ "invite": invite, "public_key": key, "name": name });
         self.call("POST", "/v1/register", None, Some(body)).await
     }
+
+    /// Invites and registers a device with `role`.
+    async fn join(&self, role: &Role, key: &str, name: &str) -> Dev {
+        let invite = self.store.create_invite(role).unwrap();
+        let (status, reg) = self.register(&invite, key, name).await;
+        assert_eq!(status, 200, "{reg}");
+        Dev {
+            id: DeviceId(reg["device_id"].as_u64().unwrap()),
+            secret: reg["secret"].as_str().unwrap().to_string(),
+        }
+    }
+
+    async fn peers(&self, dev: &Dev) -> Value {
+        let (status, peers) = self.call("GET", "/v1/peers", Some(&dev.secret), None).await;
+        assert_eq!(status, 200, "{peers}");
+        peers
+    }
 }
 
 fn names(peers: &Value) -> Vec<String> {
@@ -129,29 +154,47 @@ fn names(peers: &Value) -> Vec<String> {
     v
 }
 
+fn peer<'a>(peers: &'a Value, name: &str) -> &'a Value {
+    peers["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == name)
+        .unwrap_or_else(|| panic!("{name} not in {peers}"))
+}
+
 #[tokio::test]
 async fn register_list_update_and_whoami() {
     let coord = start(None).await;
-    let owner_invite = coord.store.create_invite(Role::Owner, &[]).unwrap();
-    let laptop_invite = coord.store.create_invite(Role::Owner, &[]).unwrap();
-    let guest_invite = coord.store.create_invite(Role::Guest, &[25565]).unwrap();
+    let owner_invite = coord.store.create_invite(&Role::Owner).unwrap();
+    let laptop_invite = coord.store.create_invite(&Role::Owner).unwrap();
 
     let (status, info) = coord.call("GET", "/v1/info", None, None).await;
     assert_eq!(status, 200);
-    assert_eq!(info["api"], 1);
+    assert_eq!(
+        info,
+        json!({"service": "arcadia-nexus-coordinator", "version": nexus_core::version(), "api": 1})
+    );
 
-    // Register the PC (owner), a friend (guest) and the laptop (owner).
+    // Register the PC (owner), then a friend (guest with 25565 on the PC)
+    // and the laptop (owner).
     let (status, pc) = coord.register(&owner_invite, KEY_PC, "PC").await;
     assert_eq!(status, 200, "{pc}");
+    assert_eq!(pc["device_id"], 1);
     assert_eq!(pc["virtual_ip"], "100.64.0.1");
-    assert_eq!(pc["role"], "owner");
+    assert_eq!(pc["role"], json!({"kind": "owner"}));
     let pc_secret = pc["secret"].as_str().unwrap().to_string();
 
+    let guest_role = Role::guest([(DeviceId(1), [25565])]);
+    let guest_invite = coord.store.create_invite(&guest_role).unwrap();
     let (status, friend) = coord.register(&guest_invite, KEY_FRIEND, "Friend").await;
     assert_eq!(status, 200, "{friend}");
     assert_eq!(friend["virtual_ip"], "100.64.0.2");
-    assert_eq!(friend["role"], "guest");
-    assert_eq!(friend["ports"], json!([25565]));
+    assert_eq!(
+        friend["role"],
+        json!({"kind": "guest", "access": [{"device": 1, "ports": [25565]}]})
+    );
+    assert!(friend["secret"].as_str().is_some());
     let friend_secret = friend["secret"].as_str().unwrap().to_string();
 
     let (status, laptop) = coord.register(&laptop_invite, KEY_LAPTOP, "Laptop").await;
@@ -174,8 +217,14 @@ async fn register_list_update_and_whoami() {
     );
 
     // Bad input is refused before the invite is spent.
-    let spare = coord.store.create_invite(Role::Owner, &[]).unwrap();
+    let spare = coord.store.create_invite(&Role::Owner).unwrap();
     let (status, err) = coord.register(&spare, "not-a-key", "X").await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (400, Some("invalid_public_key"))
+    );
+    let zeros = PublicKey::from_bytes([0; 32]).to_base64();
+    let (status, err) = coord.register(&spare, &zeros, "X").await;
     assert_eq!(
         (status, err["error"].as_str()),
         (400, Some("invalid_public_key"))
@@ -194,27 +243,32 @@ async fn register_list_update_and_whoami() {
     let (status, _) = coord.register(&spare, KEY_OTHER, "Spare").await;
     assert_eq!(status, 200);
 
-    // Owners see every other device; guests see only owner devices.
+    // Owners see every other device and reach every port; they see each
+    // guest's access so they can enforce it.
     let (status, peers) = coord.call("GET", "/v1/peers", Some(&pc_secret), None).await;
     assert_eq!(status, 200, "{peers}");
     assert_eq!(peers["me"]["name"], "PC");
+    assert_eq!(peers["me"]["device_id"], 1);
     assert_eq!(names(&peers), ["Friend", "Laptop", "Spare"]);
-    let friend_seen = peers["peers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "Friend")
-        .unwrap();
-    assert_eq!(friend_seen["ports"], json!([25565]));
+    let friend_seen = peer(&peers, "Friend");
+    assert_eq!(friend_seen["role"], friend["role"]);
     assert_eq!(friend_seen["public_key"], KEY_FRIEND);
+    assert_eq!(friend_seen["virtual_ip"], "100.64.0.2");
+    assert_eq!(friend_seen["endpoint"], Value::Null);
+    assert_eq!(friend_seen["reach"], json!({"kind": "all"}));
     assert!(friend_seen.get("secret").is_none());
 
+    // The guest sees only the PC, with its port.
     let (status, peers) = coord
         .call("GET", "/v1/peers", Some(&friend_secret), None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(peers["me"]["role"], "guest");
-    assert_eq!(names(&peers), ["Laptop", "PC", "Spare"]);
+    assert_eq!(peers["me"]["role"], friend["role"]);
+    assert_eq!(names(&peers), ["PC"]);
+    assert_eq!(
+        peer(&peers, "PC")["reach"],
+        json!({"kind": "ports", "ports": [25565]})
+    );
 
     // Auth is required and checked.
     let (status, err) = coord.call("GET", "/v1/peers", None, None).await;
@@ -241,12 +295,7 @@ async fn register_list_update_and_whoami() {
     let (_, peers) = coord
         .call("GET", "/v1/peers", Some(&laptop_secret), None)
         .await;
-    let pc_seen = peers["peers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "PC")
-        .unwrap();
+    let pc_seen = peer(&peers, "PC");
     assert_eq!(pc_seen["endpoint"], "203.0.113.7:41641");
     assert!(pc_seen["endpoint_updated"].as_i64().is_some());
 
@@ -265,6 +314,152 @@ async fn register_list_update_and_whoami() {
 }
 
 #[tokio::test]
+async fn guest_with_25565_on_the_pc_sees_and_gets_only_the_pc() {
+    let coord = start(None).await;
+    let pc = coord.join(&Role::Owner, KEY_PC, "PC").await;
+    let laptop = coord.join(&Role::Owner, KEY_LAPTOP, "Laptop").await;
+    let minecraft = Role::guest([(pc.id, [25565])]);
+    let friend = coord.join(&minecraft, KEY_FRIEND, "Friend").await;
+    let other = coord.join(&minecraft, KEY_OTHER, "Other friend").await;
+
+    for guest in [&friend, &other] {
+        let peers = coord.peers(guest).await;
+        // Not the laptop, not the other guest.
+        assert_eq!(names(&peers), ["PC"], "{peers}");
+        let seen = peer(&peers, "PC");
+        assert_eq!(seen["device_id"], pc.id.0);
+        assert_eq!(seen["public_key"], KEY_PC);
+        assert_eq!(seen["virtual_ip"], "100.64.0.1");
+        assert_eq!(seen["reach"], json!({"kind": "ports", "ports": [25565]}));
+    }
+
+    // Both owner devices still see everyone, with every port.
+    for owner in [&pc, &laptop] {
+        let peers = coord.peers(owner).await;
+        assert_eq!(peers["peers"].as_array().unwrap().len(), 3, "{peers}");
+        for p in peers["peers"].as_array().unwrap() {
+            assert_eq!(p["reach"], json!({"kind": "all"}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn guest_with_ports_on_both_owner_devices_sees_both() {
+    let coord = start(None).await;
+    let pc = coord.join(&Role::Owner, KEY_PC, "PC").await;
+    let laptop = coord.join(&Role::Owner, KEY_LAPTOP, "Laptop").await;
+    let role = Role::guest([(pc.id, vec![25565]), (laptop.id, vec![8080, 8081])]);
+    let friend = coord.join(&role, KEY_FRIEND, "Friend").await;
+    let _other = coord
+        .join(&Role::guest([(pc.id, [25565])]), KEY_OTHER, "Other friend")
+        .await;
+
+    let peers = coord.peers(&friend).await;
+    assert_eq!(names(&peers), ["Laptop", "PC"]);
+    assert_eq!(
+        peer(&peers, "PC")["reach"],
+        json!({"kind": "ports", "ports": [25565]})
+    );
+    assert_eq!(
+        peer(&peers, "Laptop")["reach"],
+        json!({"kind": "ports", "ports": [8080, 8081]})
+    );
+}
+
+/// Writes a version 1 database (P1-02 schema): PC and laptop (owners), two
+/// guests with the global port list 25565, and an unused guest invite.
+fn write_v1_database(dir: &Path, secrets: &[&str; 4], invite: &str) {
+    let conn = rusqlite::Connection::open(dir.join(cli::DB_FILE)).unwrap();
+    conn.execute_batch(store::MIGRATIONS[0]).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    let rows = [
+        (1, "PC", KEY_PC, "owner", ""),
+        (2, "Friend", KEY_FRIEND, "guest", "25565"),
+        (3, "Laptop", KEY_LAPTOP, "owner", ""),
+        (4, "Other friend", KEY_OTHER, "guest", "25565,25575"),
+    ];
+    for ((id, name, key, role, ports), secret) in rows.into_iter().zip(secrets) {
+        conn.execute(
+            "INSERT INTO devices (id, name, public_key, virtual_ip, role, ports, secret_hash, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+            rusqlite::params![
+                id,
+                name,
+                key,
+                format!("100.64.0.{id}"),
+                role,
+                ports,
+                token::hash(secret)
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO invites (token_hash, role, ports, created_at) VALUES (?1, 'guest', '25565', 0)",
+        [token::hash(invite)],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn version_1_database_upgrades_guests_to_every_owner_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = ["a", "b", "c", "d"].map(|c| c.repeat(43));
+    let invite = "i".repeat(43);
+    write_v1_database(
+        dir.path(),
+        &[&secrets[0], &secrets[1], &secrets[2], &secrets[3]],
+        &invite,
+    );
+
+    let coord = start(Some(dir)).await;
+    assert_eq!(coord.store.version().unwrap(), store::schema_version());
+    let dev = |i: usize| Dev {
+        id: DeviceId(i as u64 + 1),
+        secret: secrets[i].clone(),
+    };
+
+    // The old guest keeps 25565 on both owner devices, and still does not
+    // see the other guest.
+    let peers = coord.peers(&dev(1)).await;
+    assert_eq!(names(&peers), ["Laptop", "PC"]);
+    assert_eq!(
+        peers["me"]["role"],
+        json!({"kind": "guest", "access": [
+            {"device": 1, "ports": [25565]},
+            {"device": 3, "ports": [25565]}
+        ]})
+    );
+    for name in ["PC", "Laptop"] {
+        assert_eq!(
+            peer(&peers, name)["reach"],
+            json!({"kind": "ports", "ports": [25565]})
+        );
+    }
+    let peers = coord.peers(&dev(3)).await;
+    assert_eq!(
+        peer(&peers, "PC")["reach"],
+        json!({"kind": "ports", "ports": [25565, 25575]})
+    );
+
+    // Owners are unchanged.
+    let peers = coord.peers(&dev(0)).await;
+    assert_eq!(names(&peers), ["Friend", "Laptop", "Other friend"]);
+
+    // The unused v1 invite still registers, with 25565 on both owners.
+    let key = PublicKey::from_bytes([77; 32]).to_base64();
+    let (status, reg) = coord.register(&invite, &key, "New friend").await;
+    assert_eq!(status, 200, "{reg}");
+    assert_eq!(
+        reg["role"],
+        json!({"kind": "guest", "access": [
+            {"device": 1, "ports": [25565]},
+            {"device": 3, "ports": [25565]}
+        ]})
+    );
+}
+
+#[tokio::test]
 async fn wrong_fingerprint_is_refused() {
     let coord = start(None).await;
     let wrong = "AB:".repeat(31) + "AB";
@@ -280,7 +475,7 @@ async fn data_survives_a_restart_with_the_same_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let first = start(Some(dir)).await;
-    let invite = first.store.create_invite(Role::Owner, &[]).unwrap();
+    let invite = first.store.create_invite(&Role::Owner).unwrap();
     let (status, pc) = first.register(&invite, KEY_PC, "PC").await;
     assert_eq!(status, 200);
     let fingerprint = first.fingerprint.clone();
@@ -298,51 +493,118 @@ async fn data_survives_a_restart_with_the_same_certificate() {
     assert_eq!(peers["me"]["virtual_ip"], "100.64.0.1");
 }
 
-#[test]
-fn invite_command_creates_a_token_that_registers() {
-    let dir = tempfile::tempdir().unwrap();
+/// Runs the coordinator binary on `dir`; returns exit code, stdout, stderr.
+fn run_coord(dir: &Path, args: &[&str]) -> (Option<i32>, String, String) {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_nexus-coord"))
-        .args([
-            "invite",
-            "--role",
-            "guest",
-            "--ports",
-            "25565",
-            "--lang",
-            "en",
-            "--data-dir",
-        ])
-        .arg(dir.path())
+        .args(args)
+        .arg("--data-dir")
+        .arg(dir)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn invite_and_devices_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(cli::DB_FILE);
+    let key = |s: &str| PublicKey::from_base64(s).unwrap();
+
+    // No devices yet: a hint, and a guest invite naming device 1 fails.
+    let (code, stdout, _) = run_coord(dir.path(), &["devices", "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("No devices registered yet"), "{stdout}");
+    let (code, _, stderr) = run_coord(
+        dir.path(),
+        &[
+            "invite", "--role", "guest", "--device", "1", "--ports", "25565", "--lang", "en",
+        ],
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("There is no device 1"), "{stderr}");
+
+    // An owner invite from the command line registers the PC.
+    let (code, stdout, stderr) = run_coord(dir.path(), &["invite", "--role", "owner"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let token_line = |out: &str| {
+        out.lines()
+            .map(str::trim)
+            .find(|l| token::is_well_formed(l))
+            .expect("token line")
+            .to_string()
+    };
+    let pc = Store::open(&db)
+        .unwrap()
+        .register(&token_line(&stdout), &key(KEY_PC), "PC")
+        .unwrap();
+    assert_eq!(pc.role, Role::Owner);
+
+    // A guest invite for 25565 on the PC.
+    let (code, stdout, stderr) = run_coord(
+        dir.path(),
+        &[
+            "invite", "--role", "guest", "--device", "1", "--ports", "25565", "--lang", "en",
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
     assert!(
         stdout.contains("Certificate fingerprint (SHA-256): "),
         "{stdout}"
     );
-    assert!(stdout.contains("25565"), "{stdout}");
-    let token = stdout
-        .lines()
-        .map(str::trim)
-        .find(|l| nexus_coord::token::is_well_formed(l))
-        .expect("token line");
-
-    let store = Store::open(&dir.path().join(cli::DB_FILE)).unwrap();
-    let reg = store.register(token, KEY_FRIEND, "Friend").unwrap();
-    assert_eq!(reg.role, Role::Guest);
-    assert_eq!(reg.ports, vec![25565]);
-
-    // Guests without ports are refused, in the chosen language.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nexus-coord"))
-        .args(["invite", "--role", "guest", "--lang", "es", "--data-dir"])
-        .arg(dir.path())
-        .output()
+    assert!(
+        stdout.contains("PC #1 (100.64.0.1), ports 25565"),
+        "{stdout}"
+    );
+    let friend = Store::open(&db)
+        .unwrap()
+        .register(&token_line(&stdout), &key(KEY_FRIEND), "Friend")
         .unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("puertos"));
+    assert_eq!(friend.role, Role::guest([(DeviceId(1), [25565])]));
+
+    // Unknown and guest devices are refused, in the chosen language, and
+    // no invite is written.
+    let (code, _, stderr) = run_coord(
+        dir.path(),
+        &[
+            "invite", "--role", "guest", "--device", "99", "--ports", "25565", "--lang", "es",
+        ],
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("No existe el equipo 99"), "{stderr}");
+    let friend_id = friend.device_id.to_string();
+    let (code, _, stderr) = run_coord(
+        dir.path(),
+        &[
+            "invite", "--role", "guest", "--device", &friend_id, "--ports", "25565", "--lang", "en",
+        ],
+    );
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("(Friend) is a guest"), "{stderr}");
+
+    // Guests without a device are refused by the parser (exit code 2).
+    let (code, _, stderr) = run_coord(
+        dir.path(),
+        &[
+            "invite", "--role", "guest", "--ports", "25565", "--lang", "es",
+        ],
+    );
+    assert_eq!(code, Some(2));
+    assert!(stderr.contains("--device"), "{stderr}");
+
+    // `devices` lists ids, IPs, roles and access.
+    let (code, stdout, _) = run_coord(dir.path(), &["devices", "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    let pc_line = stdout.lines().find(|l| l.starts_with("1 ")).unwrap();
+    assert!(pc_line.contains("PC") && pc_line.contains("100.64.0.1"));
+    assert!(pc_line.contains("owner"), "{stdout}");
+    let friend_line = stdout.lines().find(|l| l.starts_with("2 ")).unwrap();
+    assert!(friend_line.contains("guest"), "{stdout}");
+    assert!(friend_line.ends_with("PC #1: 25565"), "{stdout}");
+    let (_, stdout, _) = run_coord(dir.path(), &["devices", "--lang", "es"]);
+    assert!(stdout.contains("IP virtual"), "{stdout}");
+    assert!(stdout.contains("persona invitada"), "{stdout}");
 }
