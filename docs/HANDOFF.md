@@ -9,9 +9,11 @@ Read this before starting any work, and update it when you finish one.
   docs, PC scripts (`scripts/Check-Setup.ps1`, `scripts/build-windows.ps1`,
   `scripts/Build-Nexus.cmd`) and a Cargo workspace with seven placeholder
   crates. Only `nexus-core::vip` has real logic (virtual IP allocation).
-- **Not built yet**: the workspace was written in a cloud session (no cargo
-  build there). First build happens on Greg's PC with
-  `Build-Nexus.cmd -Ref claude/phase-0-coordinator`.
+- **Built and tested on Greg's laptop** (2026-12-04, commit `446e202`):
+  `Check-Setup.ps1` all OK except `gh auth login` (pending), and
+  `Build-Nexus.cmd -Ref claude/phase-0-coordinator` passed fmt, clippy,
+  test and release build, and deployed both exe files. The PC has not
+  been set up yet.
 - Next: phase 1 wave 1 (P1-01, P1-02, P1-03 in [TASKS.md](TASKS.md)).
 
 ## 2. Decisions (grill, 2026-12-04)

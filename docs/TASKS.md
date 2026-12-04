@@ -8,7 +8,7 @@ one branch per task (`claude/<id>-<short-name>`). Status: `todo`,
 
 | Id | Goal | May change | Done when | Status |
 |----|------|------------|-----------|--------|
-| P0-01 | Rules, skills, docs, PC build scripts, workspace skeleton | everything | Greg's PC passes `Check-Setup.ps1` and `Build-Nexus.cmd -Ref claude/phase-0-coordinator` | pr |
+| P0-01 | Rules, skills, docs, PC build scripts, workspace skeleton | everything | Greg's PC passes `Check-Setup.ps1` and `Build-Nexus.cmd -Ref claude/phase-0-coordinator` (passed on the laptop 2026-12-04) | pr |
 
 ## Phase 1: private network between Greg's devices
 
