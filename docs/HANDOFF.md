@@ -7,9 +7,10 @@ Read this before starting any work, and update it when you finish one.
 - Phase 0 is merged into `main` (PR #1): rules (`CLAUDE.md`), skills
   (`coordinate`, `worker`, `share-project-memory`), docs, PC scripts and the
   Cargo workspace. Built and tested on Greg's laptop (2026-12-04).
-- **Phase 1 wave 1 is in review** (2026-12-04). Each branch passed
-  `build-windows.ps1 -NoDeploy` (fmt, clippy, test, release build) on Greg's
-  computer:
+- **Phase 1 wave 1 is merged into `main`** (2026-12-04, by the coordinator
+  under the new merge rule). Each branch passed `build-windows.ps1 -NoDeploy`
+  (fmt, clippy, test, release build) on Greg's computer after `main` was
+  merged into it:
   - P1-01 PR #2 `claude/P1-01-identity-config`: `nexus-core` gets
     `identity` (X25519, WireGuard base64), `device`, `config`
     (`defaults_version` upgrade) and `permissions`.
@@ -21,16 +22,19 @@ Read this before starting any work, and update it when you finish one.
     static config, with `tunnel` and `keygen` examples. **Untested:** the real
     LAN ping between PC and laptop (needs admin and `wintun.dll`; steps in
     ONBOARDING 6.1).
-- The three PRs conflict in `Cargo.lock` and `docs/ONBOARDING.md`. The
-  coordinator merges `main` into the remaining branches after each merge.
+- The workspace says `rust-version = 1.80`, but the coordinator's
+  dependencies (rusqlite 0.43, rcgen 0.14, sha2 0.11, time) need Rust 1.89.
+  The toolchain is `stable`, so builds work. Raising `rust-version` to
+  1.89 is an open follow-up.
 - Known duplication, to remove in P1-04: `nexus-coord` (`api.rs`) and
   `nexus-net` (`keys.rs`, `test_config.rs`) have their own key and role
   types instead of `nexus-core`'s. They also use different versions of
   `toml` and `base64`.
-- Decided 2026-12-04: guest ports are per owner device (section 2). P1-01
-  is being updated; the coordinator follows in P1-08.
-- Next: Greg reviews and merges #2 to #4 and runs the P1-03 ping test; then
-  wave 2 (P1-04 agent loop, P1-06 DuckDNS and port check).
+- Decided 2026-12-04: guest ports are per owner device (section 2).
+  `nexus-core` already works this way; the coordinator follows in P1-08.
+- Next: Greg runs the P1-03 LAN ping test (ONBOARDING 6.1); then wave 2
+  (P1-04 agent loop, P1-08 coordinator on nexus-core types, then P1-06
+  DuckDNS and port check).
 
 ## 2. Decisions (grill, 2026-12-04)
 
