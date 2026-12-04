@@ -50,7 +50,8 @@ notes from there unless Greg asks.
 - "Grill me" = multiple-choice questions with a recommended option, one
   decision each, never open questions; show visual mockups before
   building anything visual.
-- Don't merge to `main`, force-push or delete branches without Greg.
+- The coordinator merges PRs into `main` itself (Greg, 2026-12-04), see
+  "Git" below. Never force-push or delete branches without Greg.
 
 ## Where work runs: on Greg's computer
 
@@ -79,3 +80,16 @@ or Remote Control hop. Skills: [coordinate](.claude/skills/coordinate/SKILL.md),
 - Before handing out a build, the branch must contain the latest `main`
   (`git merge-base --is-ancestor origin/main HEAD`).
 - Commit messages: imperative, English, one change per commit.
+- **Merging** (only the coordinator; workers never merge). The coordinator
+  merges a PR into `main` with a merge commit (`gh pr merge <n> --merge`)
+  when all of these hold:
+  1. the diff was reviewed: scope respected, tests added, no secrets
+     (rule 1), en + es texts, docs updated;
+  2. the branch contains the latest `main` (merge `main` into it and fix
+     conflicts first);
+  3. `scripts\build-windows.ps1 -NoDeploy` passed on Greg's computer on the
+     branch's last commit;
+  4. Greg has not said to hold it ("espera").
+  Manual tests (admin rights, two machines, anything visual) stay Greg's:
+  the code may be merged, but the task stays `review` in TASKS.md until he
+  confirms. A cloud session never merges (it cannot build).

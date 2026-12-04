@@ -4,17 +4,37 @@ Read this before starting any work, and update it when you finish one.
 
 ## 1. State
 
-- Phase 0 is on branch `claude/phase-0-coordinator` (PR to `main`): rules
-  (`CLAUDE.md`), skills (`coordinate`, `worker`, `share-project-memory`),
-  docs, PC scripts (`scripts/Check-Setup.ps1`, `scripts/build-windows.ps1`,
-  `scripts/Build-Nexus.cmd`) and a Cargo workspace with seven placeholder
-  crates. Only `nexus-core::vip` has real logic (virtual IP allocation).
-- **Built and tested on Greg's laptop** (2026-12-04, commit `446e202`):
-  `Check-Setup.ps1` all OK (GitHub CLI logged in), and
-  `Build-Nexus.cmd -Ref claude/phase-0-coordinator` passed fmt, clippy,
-  test and release build, and deployed both exe files. The PC has not
-  been set up yet.
-- Next: phase 1 wave 1 (P1-01, P1-02, P1-03 in [TASKS.md](TASKS.md)).
+- Phase 0 is merged into `main` (PR #1): rules (`CLAUDE.md`), skills
+  (`coordinate`, `worker`, `share-project-memory`), docs, PC scripts and the
+  Cargo workspace. Built and tested on Greg's laptop (2026-12-04).
+- **Phase 1 wave 1 is merged into `main`** (2026-12-04, by the coordinator
+  under the new merge rule). Each branch passed `build-windows.ps1 -NoDeploy`
+  (fmt, clippy, test, release build) on Greg's computer after `main` was
+  merged into it:
+  - P1-01 PR #2 `claude/P1-01-identity-config`: `nexus-core` gets
+    `identity` (X25519, WireGuard base64), `device`, `config`
+    (`defaults_version` upgrade) and `permissions`.
+  - P1-02 PR #3 `claude/P1-02-coordinator-api`: the coordinator API
+    (`/v1/register`, `peers`, `endpoint`, `whoami`, `info`), with a SQLite
+    store, a pinned self-signed TLS certificate, and `invite`/`serve` CLI
+    commands in en + es.
+  - P1-03 PR #4 `claude/P1-03-tunnel`: a wintun + boringtun tunnel from a
+    static config, with `tunnel` and `keygen` examples. **Untested:** the real
+    LAN ping between PC and laptop (needs admin and `wintun.dll`; steps in
+    ONBOARDING 6.1).
+- The workspace says `rust-version = 1.80`, but the coordinator's
+  dependencies (rusqlite 0.43, rcgen 0.14, sha2 0.11, time) need Rust 1.89.
+  The toolchain is `stable`, so builds work. Raising `rust-version` to
+  1.89 is an open follow-up.
+- Known duplication, to remove in P1-04: `nexus-coord` (`api.rs`) and
+  `nexus-net` (`keys.rs`, `test_config.rs`) have their own key and role
+  types instead of `nexus-core`'s. They also use different versions of
+  `toml` and `base64`.
+- Decided 2026-12-04: guest ports are per owner device (section 2).
+  `nexus-core` already works this way; the coordinator follows in P1-08.
+- Next: Greg runs the P1-03 LAN ping test (ONBOARDING 6.1); then wave 2
+  (P1-04 agent loop, P1-08 coordinator on nexus-core types, then P1-06
+  DuckDNS and port check).
 
 ## 2. Decisions (grill, 2026-12-04)
 
@@ -25,6 +45,7 @@ Read this before starting any work, and update it when you finish one.
 | Where work runs | Everything on Greg's computer, PC or laptop (`D:\Development\Arcadia Nexus`): coordinator session and workers there, local builds; cloud only as fallback |
 | Network server | Coordinator + relay on Greg's PC, two forwarded ports, DuckDNS, outside port check; movable to a VPS later |
 | Minecraft | Friends install the app and accept an invite; they see only port 25565. No public address without the app |
+| Guest ports | Per owner device: a guest with 25565 on the PC does not see or reach the laptop (decided 2026-12-04) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
@@ -35,7 +56,9 @@ Read this before starting any work, and update it when you finish one.
 - Spanish (Latin American) with Greg; code, commits, PRs and docs in English.
 - "Grill me": multiple choice, a recommended option, one decision each;
   mockups before anything visual.
-- Greg merges PRs; nobody else merges, force-pushes or deletes branches.
+- The coordinator merges PRs once reviewed and green on Greg's computer
+  (Greg, 2026-12-04; conditions in CLAUDE.md "Git"). Manual tests stay
+  Greg's. Nobody force-pushes or deletes branches without Greg.
 
 ## 4. Keeping this page current
 

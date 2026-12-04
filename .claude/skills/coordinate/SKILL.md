@@ -13,7 +13,7 @@ itself: it plans, launches workers, reviews, builds and reports.
 
 1. `git fetch origin` and `git switch main && git pull --ff-only`.
 2. Read `docs/HANDOFF.md`, `docs/TASKS.md`, `docs/project-memory/INDEX.md`.
-3. Check open PRs: `gh pr list`. A task whose PR Greg merged becomes
+3. Check open PRs: `gh pr list`. A task whose PR was merged becomes
    `done` in TASKS.md.
 
 ## 2. Plan
@@ -67,7 +67,15 @@ For each finished worker:
    in a follow-up worker; never hand Greg a red branch.
 3. Push and open the PR: `gh pr create --base main --head <branch>` with
    a summary, how it was tested and what Greg should try.
-4. Update `docs/TASKS.md` (status, PR link) in the coordinator's own
+4. Merge it yourself when the merge conditions in CLAUDE.md ("Git") hold:
+   one PR at a time; before each, merge the latest `origin/main` into the
+   branch, fix conflicts (`Cargo.lock`: re-resolve with
+   `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -w`),
+   rebuild with `build-windows.ps1 -NoDeploy`, push, then
+   `gh pr merge <n> --merge`. Red build or Greg said "espera": do not merge.
+   Never force-push or delete branches.
+5. Update `docs/TASKS.md` (status `done` with PR link once merged; `review`
+   while a manual test of Greg's is pending) in the coordinator's own
    small PR or in the next task's branch.
 
 ## 5. Report to Greg (Spanish)
@@ -75,7 +83,8 @@ For each finished worker:
 - Which tasks finished, their PRs, test results, what to try.
 - When Greg wants to try it: `Build-Nexus.cmd -Ref <branch>` deploys it to
   `D:\Development\Arcadia Nexus` (`ArcadiaNexus.exe`, `ArcadiaNexusCoord.exe`).
-- Then launch the next wave. Never merge, force-push or delete branches.
+- What was merged, and which manual tests are still Greg's.
+- Then launch the next wave. Never force-push or delete branches.
 
 ## 6. Close the phase
 
