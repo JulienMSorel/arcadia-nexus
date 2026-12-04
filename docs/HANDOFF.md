@@ -52,7 +52,9 @@ Read this before starting any work, and update it when you finish one.
 - Spanish (Latin American) with Greg; code, commits, PRs and docs in English.
 - "Grill me": multiple choice, a recommended option, one decision each;
   mockups before anything visual.
-- Greg merges PRs; nobody else merges, force-pushes or deletes branches.
+- The coordinator merges PRs once reviewed and green on Greg's computer
+  (Greg, 2026-12-04; conditions in CLAUDE.md "Git"). Manual tests stay
+  Greg's. Nobody force-pushes or deletes branches without Greg.
 
 ## 4. Keeping this page current
 
