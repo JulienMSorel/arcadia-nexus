@@ -34,13 +34,8 @@ pub const ROLES_MAX_AGE_SECS: u64 = 600;
 /// Wait at least this long between two failed role fetches.
 pub const ROLES_RETRY_SECS: u64 = 60;
 
-/// How a peer is reached.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PathKind {
-    Direct,
-    Relay,
-}
+/// How a peer is reached (`"direct"` or `"relay"` in the file).
+pub use nexus_net::PathKind;
 
 /// This device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,14 +133,12 @@ impl StatusFile {
     }
 }
 
-/// The path to a peer from its last handshake.
-///
-/// TODO(P1-05): the relay worker exposes a per-peer direct/relay path in
-/// `nexus-net`; use it here instead of assuming every live tunnel is
-/// direct (today there is no relay, so that is true).
-pub fn path_from_handshake(handshake_ago: Option<Duration>) -> Option<PathKind> {
+/// The path to show for a peer: the engine's (direct or relay) while the
+/// tunnel is up, that is with a handshake younger than
+/// [`CONNECTED_WITHIN_SECS`]; none otherwise.
+pub fn live_path(handshake_ago: Option<Duration>, engine: PathKind) -> Option<PathKind> {
     match handshake_ago {
-        Some(ago) if ago.as_secs() < CONNECTED_WITHIN_SECS => Some(PathKind::Direct),
+        Some(ago) if ago.as_secs() < CONNECTED_WITHIN_SECS => Some(engine),
         _ => None,
     }
 }
@@ -218,7 +211,7 @@ impl Tracker {
                     virtual_ip: k.virtual_ip,
                     role: self.roles.get(&k.device_id).cloned(),
                     endpoint: kept.and_then(|o| o.endpoint).or(k.endpoint),
-                    path: kept.and_then(|o| o.path),
+                    path: kept.and_then(|o| o.path).or(k.path),
                     last_handshake: kept.and_then(|o| o.last_handshake),
                     tx_bytes: kept.map_or(0, |o| o.tx_bytes),
                     rx_bytes: kept.map_or(0, |o| o.rx_bytes),
@@ -256,7 +249,7 @@ impl Tracker {
             if s.endpoint.is_some() {
                 p.endpoint = s.endpoint;
             }
-            p.path = path_from_handshake(s.last_handshake);
+            p.path = live_path(s.last_handshake, s.path);
             p.tx_bytes = s.tx_bytes as u64;
             p.rx_bytes = s.rx_bytes as u64;
         }
@@ -320,6 +313,7 @@ mod tests {
             public_key: PrivateKey::from_bytes([n; 32]).public_key(),
             virtual_ip: Ipv4Addr::new(100, 64, 0, n),
             endpoint: Some(format!("203.0.113.{n}:41641").parse().unwrap()),
+            path: None,
         }
     }
 
@@ -340,6 +334,7 @@ mod tests {
             last_handshake: ago.map(Duration::from_secs),
             tx_bytes: tx,
             rx_bytes: rx,
+            path: PathKind::Direct,
         }
     }
 
@@ -385,13 +380,28 @@ mod tests {
     }
 
     #[test]
-    fn old_handshakes_mean_no_path() {
+    fn the_engine_path_shows_while_the_tunnel_is_up() {
+        let recent = Some(Duration::from_secs(10));
+        assert_eq!(live_path(recent, PathKind::Direct), Some(PathKind::Direct));
+        assert_eq!(live_path(recent, PathKind::Relay), Some(PathKind::Relay));
+        let old = Some(Duration::from_secs(180));
+        assert_eq!(live_path(old, PathKind::Relay), None);
+        assert_eq!(live_path(None, PathKind::Direct), None);
+    }
+
+    #[test]
+    fn relay_path_reaches_the_file() {
+        let mut t = Tracker::new(this(), "h:8443", &[], 0);
+        t.synced(&[known(2)], 10);
+        let mut s = engine(2, Some(3), 1, 1);
+        s.path = PathKind::Relay;
+        t.engine_status(&[s], 20);
+        let json = t.snapshot(20).to_json();
+        assert!(json.contains("\"path\": \"relay\""), "{json}");
         assert_eq!(
-            path_from_handshake(Some(Duration::from_secs(10))),
-            Some(PathKind::Direct)
+            StatusFile::parse(&json).unwrap().peers[0].path,
+            Some(PathKind::Relay)
         );
-        assert_eq!(path_from_handshake(Some(Duration::from_secs(180))), None);
-        assert_eq!(path_from_handshake(None), None);
     }
 
     #[test]
