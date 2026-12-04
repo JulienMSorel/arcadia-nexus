@@ -69,12 +69,12 @@ private key never leaves it.
 | Crate | Kind | Holds |
 |-------|------|-------|
 | `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
-| `nexus-net` | lib | boringtun tunnels, wintun adapter, endpoint discovery, hole punching, relay client (now: static test-config tunnel, section 6.1) |
+| `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync, direct paths), static test-config tunnel (section 6.1); later hole punching and the relay client |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay, DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
 | `nexus-ports` | lib | per-guest port sharing, Minecraft server status |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
-| `nexus-app` | bin `ArcadiaNexus.exe` | egui window, tray icon, Windows service, i18n |
+| `nexus-app` | bin `ArcadiaNexus.exe` | now headless: `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; later egui window, tray icon, Windows service |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
@@ -158,6 +158,78 @@ ArcadiaNexusCoord.exe fingerprint
   database upgrades, and `invite`/`devices` run as the real binary
   (unknown or guest `--device` refused).
 
+### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
+
+`ArcadiaNexus.exe` (`nexus-app`, headless until P1-07) joins the network
+and runs the agent from `nexus-net`:
+
+```
+ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
+                      [--name NAME] [--advertise HOST:PORT] [--port 41641]
+                      [--data-dir DIR] [--lang en|es]
+ArcadiaNexus.exe run    [--data-dir DIR] [--lang en|es]   # admin, wintun.dll next to the exe
+ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
+```
+
+- **join** generates the device key pair locally, redeems the invite
+  (`/v1/register`) and writes the data folder. `--name` defaults to the
+  computer name. `--advertise` sets `advertised_endpoint` (see below).
+- **run** creates the `ArcadiaNexus` adapter with the device's virtual
+  IP, opens UDP `wireguard_port`, starts with the peers of the last run
+  (`peers.json`) and then, every `sync_interval_secs` (15 s): fetches
+  `/v1/peers`, applies the difference to the running engine (peers that
+  did not change keep their sessions) and reports its endpoint
+  (`PUT /v1/endpoint`). Every coordinator peer gets a 25 s keepalive, so
+  tunnels come up at once and NAT mappings stay open. When the
+  coordinator fails, the tunnels keep running with the last known peers
+  and the agent retries after 15, 15, 30, 60 ... s (at most 5 min).
+- **Endpoint reported**: `advertised_endpoint` from `config.toml` if set
+  (`host:port`, resolved by DNS to an IPv4 `ip:port` before sending), else
+  the IP `/v1/whoami` sees plus `wireguard_port`. A loopback whoami answer
+  is never reported: the PC that runs the coordinator is seen as
+  `127.0.0.1`, so it must set `advertised_endpoint` to its public name or
+  IP and the forwarded UDP port. Behind a NAT the reported port may be
+  wrong; the other side then learns the real one from the first
+  authenticated packet (roaming), and a later coordinator report does not
+  override an endpoint with a live session ("the path that works wins").
+- **Direct paths only** for now; the relay is P1-05. A laptop behind a
+  phone hotspot (carrier NAT) reaches the PC because the PC's UDP port is
+  forwarded and the laptop calls first.
+- **Data folder** (`--data-dir`, else `%ProgramData%\Arcadia Nexus\Agent`,
+  else `agent-data` next to the exe; never in the repo):
+  `config.toml` (`nexus_core::config`, `defaults_version` 2 adds
+  `advertised_endpoint` and `sync_interval_secs`), `device.toml` (device
+  id, virtual IP, **private key and device secret**; never printed or
+  logged; on Windows `icacls` limits it to this user, Administrators and
+  SYSTEM), `peers.json` (last peers, last sync and handshake times; public
+  data only).
+- **Language**: `--lang`, else `ARCADIA_NEXUS_LANG`, else the system locale.
+
+`nexus-net` modules: `engine` (peers added, removed, endpoint changed at
+runtime; peer indices are never reused while fresh ones exist),
+`peer_sync` (`diff`: current peers vs the coordinator's list ->
+`Add`/`Remove`/`SetEndpoint`, removals first), `coord_client` (HTTP/1.1
+over rustls with *ring*, accepts only the certificate with the pinned
+SHA-256 fingerprint, no CA check; request and answer types are
+`nexus_core::proto`; pure HTTP request/response parsing), `agent`
+(pure: `desired_peers`, `endpoint_from_advertised`,
+`endpoint_from_whoami`, `retry_delay`; I/O: `Agent::step`/`run`),
+`notice` (what a running tunnel reports), `windows_tunnel` (adapter, UDP
+socket, timer, agent thread). Keys are `nexus_core::identity` keys.
+`nexus-app` modules: `cli`, `i18n` (`agent.*` keys embedded with
+`include_str!`), `console` (every printed sentence), `store` (data
+folder), `main` (glue).
+
+Tests: `cargo test -p nexus-net` (diff, engine changes keep sessions,
+endpoint rules, backoff, HTTP parsing, fingerprint pinning) and
+`crates/nexus-net/tests/agent_e2e.rs`: the real coordinator on
+`127.0.0.1` with a temp folder, two owner invites, two agents' sync loop
+without the adapter; each ends up with the other (key, virtual IP,
+endpoint), then the two engines handshake over real UDP sockets on
+localhost and carry a ping. `cargo test -p nexus-app` covers the command
+line, the data folder files, the config upgrade on load and every text
+in en and es.
+
 Themes (`nexus-app`): Oro arcano (default), Grafito, Claro, picked in
 Settings and stored in the app config. Colours and fonts are in
 HANDOFF section 2; all three must keep text contrast at 4.5:1.
@@ -187,12 +259,11 @@ How it is built:
 
 | Module | Pure? | Holds |
 |--------|-------|-------|
-| `keys` | yes | base64 keys, key generation, private key that never prints |
-| `test_config` | yes | parse + validate the test config (local to `nexus-net`; unified with the `nexus-core` config in wave 2) |
+| `test_config` | yes | parse + validate the test config (keys are `nexus_core::identity` keys; the `keygen` example prints them) |
 | `routing` | yes | peer for a destination IP, peer for a UDP datagram (receiver index or handshake key), "may this decrypted packet reach the adapter" |
 | `engine` | yes (no I/O) | one boringtun `Tunn` per peer: adapter packet -> datagrams, datagram -> adapter packets, timer ticks, events, status |
 | `adapter` | yes | adapter name/GUID, `netsh` commands, where `wintun.dll` must be, setup error messages |
-| `windows_tunnel` | Windows I/O | loads `wintun.dll`, creates the `ArcadiaNexus` adapter, sets the IP (`netsh`), UDP socket on port 41641, three loops |
+| `windows_tunnel` | Windows I/O | loads `wintun.dll`, creates the `ArcadiaNexus` adapter, sets the IP (`netsh`), UDP socket on port 41641, three loops (plus the agent loop under `ArcadiaNexus.exe run`) |
 
 Unit tests (`cargo test -p nexus-net`) cover the config, routing, a full
 handshake and a ping-sized packet both ways between two in-memory `Tunn`s
@@ -275,6 +346,102 @@ If it does not work:
 | `could not open UDP port 41641` | another `tunnel.exe` still running |
 | Status stays `waiting for handshake` | endpoint IPs (step 4/5), keys swapped, UDP firewall rule, Wi-Fi "client isolation" on the router |
 | Handshake done, ping times out | ping firewall rule on the device being pinged; `Get-NetIPAddress -InterfaceAlias ArcadiaNexus` shows the 100.64.0.x address |
+
+### 6.2 Agent across two networks (P1-04, coordinator + direct path)
+
+The PC runs the coordinator and an agent at home; the laptop, on a phone
+hotspot (a different network, usually behind carrier NAT), joins with an
+invite and pings the PC's `100.64.0.x`. No relay yet (P1-05): this works
+because the PC's UDP port is forwarded and the laptop calls first.
+
+Placeholders: `<public>` is the PC's public IPv4 or its DuckDNS name
+(written `example.duckdns.org` here); `<fp>` is the coordinator
+fingerprint; `<token1>`/`<token2>` are invite tokens. Never paste the real
+values into the repo, an issue or a PR.
+
+1. **Build and deploy** on the PC (normal terminal):
+   `D:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref claude/P1-04-agent-loop`.
+   It ends with `Deploy: ArcadiaNexus.exe, ArcadiaNexusCoord.exe ->
+   D:\Development\Arcadia Nexus`.
+2. **wintun.dll**: put the amd64 `wintun.dll` (section 6.1) next to
+   `ArcadiaNexus.exe` in `D:\Development\Arcadia Nexus`. Make a folder
+   `D:\Development\Arcadia Nexus` on the laptop and copy `ArcadiaNexus.exe`
+   and `wintun.dll` into it (USB stick or LAN share).
+3. **Router** (PC's home router): forward **TCP 8443** and **UDP 41641**
+   to the PC's LAN IP. Note the public IP (router page or
+   `curl.exe https://api.ipify.org`) or use the DuckDNS name that already
+   points at it.
+4. **Firewall**, PowerShell **as administrator**.
+   On the PC:
+   ```
+   New-NetFirewallRule -DisplayName "Arcadia Nexus agent test TCP 8443" -Direction Inbound -Protocol TCP -LocalPort 8443 -Action Allow
+   New-NetFirewallRule -DisplayName "Arcadia Nexus agent test UDP" -Direction Inbound -Protocol UDP -LocalPort 41641 -Action Allow
+   New-NetFirewallRule -DisplayName "Arcadia Nexus agent test ping" -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -RemoteAddress 100.64.0.0/16 -Action Allow
+   ```
+   On the laptop, the UDP and ping rules (the last two lines).
+5. **Coordinator** (PC). Terminal 1, as administrator, in
+   `D:\Development\Arcadia Nexus`: `.\ArcadiaNexusCoord.exe serve` (leave it
+   running). Terminal 2, as administrator, same folder:
+   ```
+   .\ArcadiaNexusCoord.exe fingerprint
+   .\ArcadiaNexusCoord.exe invite --role owner
+   .\ArcadiaNexusCoord.exe invite --role owner
+   ```
+   Note `<fp>` and the two tokens (`<token1>` for the PC, `<token2>` for the
+   laptop).
+6. **PC agent**, terminal 2 (administrator):
+   ```
+   .\ArcadiaNexus.exe join --coordinator 127.0.0.1:8443 --fingerprint <fp> --invite <token1> --name PC --advertise <public>:41641
+   .\ArcadiaNexus.exe run
+   ```
+   The PC talks to its own coordinator on `127.0.0.1` (many routers do not
+   loop the public address back), so the coordinator sees it as
+   `127.0.0.1` and `--advertise` tells the others where to reach it.
+   Expect `Done: this device is "PC" with virtual IP 100.64.0.1.` (the
+   first device gets `.1`), then `Adapter ArcadiaNexus is up with
+   100.64.0.1.`, `Listening for WireGuard on UDP port 41641.` and `Told
+   the coordinator this device is reachable at <public IP>:41641.`
+7. **Laptop agent**: connect the laptop to the phone hotspot only (Wi-Fi
+   off from the home network). Terminal as administrator, in its
+   `D:\Development\Arcadia Nexus`:
+   ```
+   .\ArcadiaNexus.exe join --coordinator <public>:8443 --fingerprint <fp> --invite <token2> --name Laptop
+   .\ArcadiaNexus.exe run
+   ```
+   Expect virtual IP `100.64.0.2`, `Peer PC (100.64.0.1) added, reached at
+   <public IP>:41641.` and within a few seconds `Tunnel to 100.64.0.1 is
+   up.` On the PC, within 15 s: `Peer Laptop (100.64.0.2) added ...` and
+   `Tunnel to 100.64.0.2 is up.` (the PC may print `100.64.0.2 is now
+   reached at ...` when it learns the laptop's real NAT address).
+8. **Ping**, a normal terminal on the laptop: `ping 100.64.0.1`. Replies =
+   done. Optional: on the PC `ping 100.64.0.2` (works while the laptop's
+   tunnel is up; the 25 s keepalive keeps the NAT mapping open).
+9. **Status**: `.\ArcadiaNexus.exe status` on both (administrator) lists
+   the coordinator, the virtual IP, and each peer with its endpoint and
+   last handshake. The running agent prints a peer status every 30 s.
+10. **Resilience (optional)**: stop the coordinator (Ctrl+C in terminal 1)
+    and keep pinging: the ping keeps working; both agents print `Could not
+    sync with the coordinator ... next try in 15 s` (then 30, 60 ...).
+    Start `serve` again: `The coordinator answers again.`
+11. **Clean up**: Ctrl+C in each terminal (the adapter goes away with the
+    process). Remove the firewall rules (admin PowerShell, both machines):
+    `Remove-NetFirewallRule -DisplayName "Arcadia Nexus agent test*"`.
+    Remove the router forwards if you do not keep them. The devices stay
+    registered (`%ProgramData%\Arcadia Nexus\Agent` and `...\Coordinator`);
+    to start over, delete those folders (they hold the device and
+    coordinator keys; never copy them into the repo).
+
+If it does not work:
+
+| Symptom | Check |
+|---------|-------|
+| Laptop `join`: `cannot connect to <public>:8443` | coordinator running? TCP 8443 forward and firewall rule on the PC; is `<public>` the current public IP (DuckDNS updated)? Some ISPs put the home line behind carrier NAT too: then port forwarding cannot work (the relay, P1-05, will cover that). |
+| `the coordinator's certificate does not match the fingerprint` | copy `<fp>` again from `ArcadiaNexusCoord.exe fingerprint` (colons and case do not matter) |
+| `this invite was already used` | one token per device; make a new one with `invite --role owner` |
+| PC: `The coordinator sees this device as 127.0.0.1 ...` | the PC joined without `--advertise`: set `advertised_endpoint = "<public>:41641"` in `%ProgramData%\Arcadia Nexus\Agent\config.toml` and restart `run` |
+| Laptop stays `waiting for handshake` | UDP 41641 forward and the PC's UDP firewall rule; the PC's `run` is up; the endpoint the laptop shows for PC is the public IP |
+| Tunnel up, ping times out | ping firewall rule on the pinged device; `Get-NetIPAddress -InterfaceAlias ArcadiaNexus` |
+| `wintun.dll not found at ...` / `could not create the network adapter` | DLL next to `ArcadiaNexus.exe` (step 2) / terminal not as administrator |
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 

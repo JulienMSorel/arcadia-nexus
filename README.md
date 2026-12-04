@@ -21,5 +21,22 @@ It needs an administrator terminal and `wintun.dll` (from
 <https://www.wintun.net/>, never committed) next to the exe. Full steps:
 [docs/ONBOARDING.md, section 6.1](docs/ONBOARDING.md#61-nexus-net-try-the-tunnel-p1-03-no-coordinator-yet).
 
+## Join a network (agent)
+
+`ArcadiaNexus.exe` (headless for now) joins the network through the
+coordinator with a one-time invite and keeps WireGuard tunnels to the
+other devices in sync (direct paths; the relay comes later):
+
+```
+ArcadiaNexus.exe join --coordinator example.duckdns.org:8443 --fingerprint <sha256> --invite <token> --name Laptop
+ArcadiaNexus.exe run      # administrator, wintun.dll next to the exe
+ArcadiaNexus.exe status
+```
+
+The device's private key and secret stay in
+`%ProgramData%\Arcadia Nexus\Agent` (`--data-dir` to change it), readable
+only by you, administrators and SYSTEM. Details and the two-network test:
+[docs/ONBOARDING.md, section 6.2](docs/ONBOARDING.md#62-agent-across-two-networks-p1-04-coordinator--direct-path).
+
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
