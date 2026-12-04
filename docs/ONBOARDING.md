@@ -61,7 +61,8 @@ both ports answer. Never commit the real name or token.
 An invite code carries: the coordinator address, the fingerprint of its
 TLS certificate (self-signed, pinned, so no domain certificate is needed),
 a one-time token, the role (owner device or guest) and, for guests, the
-ports they may reach. The new device creates its key pair locally; the
+owner devices they may reach and the ports on each one (per device, so a
+guest with 25565 on the PC does not see the laptop). The new device creates its key pair locally; the
 private key never leaves it.
 
 ## 5. Crates
