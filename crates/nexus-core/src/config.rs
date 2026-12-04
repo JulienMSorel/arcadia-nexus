@@ -12,6 +12,7 @@
 //! - 1: `defaults_version`, `device_name`, `coordinator`,
 //!   `coordinator_fingerprint`, `wireguard_port`.
 //! - 2: `advertised_endpoint`, `sync_interval_secs` (agent loop, P1-04).
+//! - 3: `theme` and `language` (app window, P1-07).
 //!
 //! When a version changes the meaning of a key (rename, new unit, new
 //! default that should replace the old one), add a step to `STEPS` and bump
@@ -25,13 +26,23 @@ use serde::Serialize;
 use toml::{Table, Value};
 
 /// The `defaults_version` this build writes.
-pub const CURRENT_DEFAULTS_VERSION: u32 = 2;
+pub const CURRENT_DEFAULTS_VERSION: u32 = 3;
 
 /// Default UDP port for WireGuard (and the relay on the PC).
 pub const DEFAULT_WIREGUARD_PORT: u16 = 41641;
 
 /// Default seconds between two syncs with the coordinator.
 pub const DEFAULT_SYNC_INTERVAL_SECS: u32 = 15;
+
+/// Default window theme (Oro arcano).
+pub const DEFAULT_THEME: &str = "oro_arcano";
+
+/// Window themes the app knows. A value outside this list stays in the
+/// file (a newer app may know it) and is shown as the default theme.
+pub const THEMES: [&str; 3] = ["oro_arcano", "grafito", "claro"];
+
+/// Languages the app knows; an empty `language` means "follow the system".
+pub const LANGUAGES: [&str; 2] = ["en", "es"];
 
 /// The device's settings.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -57,6 +68,11 @@ pub struct Config {
     /// Seconds between two syncs with the coordinator (peers and own
     /// endpoint).
     pub sync_interval_secs: u32,
+    /// Window theme: one of [`THEMES`] (`oro_arcano`, `grafito`, `claro`).
+    pub theme: String,
+    /// Language of the window and the texts: `en`, `es`, or empty to
+    /// follow the system (`--lang` and `ARCADIA_NEXUS_LANG` still win).
+    pub language: String,
     /// Keys this version does not know, kept as they were so saving the
     /// file never loses them.
     #[serde(flatten)]
@@ -73,6 +89,8 @@ impl Default for Config {
             wireguard_port: DEFAULT_WIREGUARD_PORT,
             advertised_endpoint: String::new(),
             sync_interval_secs: DEFAULT_SYNC_INTERVAL_SECS,
+            theme: DEFAULT_THEME.to_string(),
+            language: String::new(),
             extra: BTreeMap::new(),
         }
     }
@@ -132,7 +150,8 @@ pub fn parse(text: &str) -> Result<Loaded, ConfigError> {
 }
 
 /// One step per version: `STEPS[n]` turns version `n` into `n + 1`.
-const STEPS: [fn(&mut Table); CURRENT_DEFAULTS_VERSION as usize] = [step_0_to_1, step_1_to_2];
+const STEPS: [fn(&mut Table); CURRENT_DEFAULTS_VERSION as usize] =
+    [step_0_to_1, step_1_to_2, step_2_to_3];
 
 /// Version 1 only introduced `defaults_version`; every field is filled
 /// from the defaults.
@@ -141,6 +160,10 @@ fn step_0_to_1(_: &mut Table) {}
 /// Version 2 only added `advertised_endpoint` and `sync_interval_secs`;
 /// both are filled from the defaults.
 fn step_1_to_2(_: &mut Table) {}
+
+/// Version 3 only added `theme` and `language`; both are filled from the
+/// defaults (Oro arcano, follow the system).
+fn step_2_to_3(_: &mut Table) {}
 
 /// Upgrades a parsed config file of any version to the current version.
 /// Never fails: missing keys get their default, wrong types are reset (and
@@ -168,6 +191,8 @@ pub fn upgrade(mut table: Table) -> Loaded {
         take(t, "advertised_endpoint", r).unwrap_or(defaults.advertised_endpoint);
     let sync_interval_secs =
         take(t, "sync_interval_secs", r).unwrap_or(defaults.sync_interval_secs);
+    let theme = take(t, "theme", r).unwrap_or(defaults.theme);
+    let language = take(t, "language", r).unwrap_or(defaults.language);
 
     let config = Config {
         defaults_version: from_version.max(CURRENT_DEFAULTS_VERSION),
@@ -177,6 +202,8 @@ pub fn upgrade(mut table: Table) -> Loaded {
         wireguard_port,
         advertised_endpoint,
         sync_interval_secs,
+        theme,
+        language,
         extra: table.into_iter().collect(),
     };
     Loaded {
@@ -261,7 +288,7 @@ mod tests {
         assert!(loaded.needs_save());
         assert!(loaded.reset.is_empty());
         let c = &loaded.config;
-        assert_eq!(c.defaults_version, 2);
+        assert_eq!(c.defaults_version, CURRENT_DEFAULTS_VERSION);
         assert_eq!(c.device_name, "PC");
         assert_eq!(c.coordinator, "example.duckdns.org:8443");
         assert_eq!(c.coordinator_fingerprint, "AB:CD");
@@ -283,16 +310,65 @@ mod tests {
                   advertised_endpoint = \"example.duckdns.org:41641\"\n\
                   sync_interval_secs = 30\n";
         let loaded = parse(v2).unwrap();
-        assert!(!loaded.needs_save());
+        assert!(loaded.reset.is_empty());
         assert_eq!(
             loaded.config.advertised_endpoint,
             "example.duckdns.org:41641"
         );
         assert_eq!(loaded.config.sync_interval_secs, 30);
 
-        let bad = parse("defaults_version = 2\nsync_interval_secs = -5\n").unwrap();
+        let bad = parse("defaults_version = 3\nsync_interval_secs = -5\n").unwrap();
         assert_eq!(bad.config.sync_interval_secs, DEFAULT_SYNC_INTERVAL_SECS);
         assert_eq!(bad.reset, ["sync_interval_secs"]);
+        assert!(bad.needs_save());
+    }
+
+    #[test]
+    fn upgrades_version_2_to_3_with_window_defaults() {
+        let v2 = "defaults_version = 2\n\
+                  device_name = \"PC\"\n\
+                  coordinator = \"example.duckdns.org:8443\"\n\
+                  advertised_endpoint = \"example.duckdns.org:41641\"\n\
+                  sync_interval_secs = 30\n";
+        let loaded = parse(v2).unwrap();
+        assert_eq!(loaded.from_version, 2);
+        assert!(loaded.needs_save());
+        assert!(loaded.reset.is_empty());
+        let c = &loaded.config;
+        assert_eq!(c.defaults_version, 3);
+        assert_eq!(c.device_name, "PC");
+        assert_eq!(c.advertised_endpoint, "example.duckdns.org:41641");
+        assert_eq!(c.sync_interval_secs, 30);
+        assert_eq!(c.theme, DEFAULT_THEME);
+        assert_eq!(c.theme, "oro_arcano");
+        assert_eq!(c.language, "");
+        let saved = c.to_toml().unwrap();
+        assert!(saved.contains("theme = \"oro_arcano\""), "{saved}");
+        assert!(saved.contains("language = \"\""), "{saved}");
+        let again = parse(&saved).unwrap();
+        assert_eq!(&again.config, c);
+        assert!(!again.needs_save());
+    }
+
+    #[test]
+    fn version_3_keeps_theme_and_language_and_resets_bad_types() {
+        let v3 = "defaults_version = 3\ntheme = \"claro\"\nlanguage = \"es\"\n";
+        let loaded = parse(v3).unwrap();
+        assert!(!loaded.needs_save());
+        assert_eq!(loaded.config.theme, "claro");
+        assert_eq!(loaded.config.language, "es");
+        assert!(THEMES.contains(&loaded.config.theme.as_str()));
+        assert!(LANGUAGES.contains(&loaded.config.language.as_str()));
+
+        // A theme a newer app added is kept as text; the app shows its default.
+        let newer = parse("defaults_version = 3\ntheme = \"aurora\"\n").unwrap();
+        assert_eq!(newer.config.theme, "aurora");
+        assert!(!newer.needs_save());
+
+        let bad = parse("defaults_version = 3\ntheme = 7\nlanguage = [\"es\"]\n").unwrap();
+        assert_eq!(bad.config.theme, DEFAULT_THEME);
+        assert_eq!(bad.config.language, "");
+        assert_eq!(bad.reset, ["theme", "language"]);
         assert!(bad.needs_save());
     }
 
