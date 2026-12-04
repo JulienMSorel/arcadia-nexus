@@ -6,18 +6,27 @@
 //! Peers can be added, removed and given a new endpoint while it runs
 //! ([`Engine::apply_changes`], fed by [`crate::peer_sync::diff`]); peers
 //! that do not change keep their sessions.
+//!
+//! Each peer with a coordinator device id may also be reached through the
+//! coordinator's relay: its [`PathState`] decides whether datagrams go
+//! straight over UDP ([`Output::to_network`]) or to the relay
+//! ([`Output::to_relay`]). Datagrams that come back through the relay go
+//! to [`Engine::handle_relayed`]. Answers always go back the way the
+//! packet came.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::handshake::parse_handshake_anon;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519;
+use nexus_core::device::DeviceId;
 use nexus_core::identity::{PrivateKey, PublicKey};
 
+use crate::path::{PathAction, PathKind, PathState, PathTiming};
 use crate::peer_sync::PeerChange;
 use crate::routing::{DatagramRoute, OutboundRoute, PeerTable};
 use crate::test_config::{PeerConfig, TestConfig};
@@ -35,6 +44,8 @@ pub const SESSION_LIFETIME: Duration = Duration::from_secs(180);
 pub struct Output {
     /// UDP datagrams to send.
     pub to_network: Vec<(SocketAddr, Vec<u8>)>,
+    /// Datagrams to send through the coordinator's relay, by device id.
+    pub to_relay: Vec<(DeviceId, Vec<u8>)>,
     /// Decrypted IP packets to write to the adapter.
     pub to_tunnel: Vec<Vec<u8>>,
     /// Things worth a log line.
@@ -45,9 +56,19 @@ impl Output {
     /// Appends everything in `other`.
     pub fn extend(&mut self, other: Output) {
         self.to_network.extend(other.to_network);
+        self.to_relay.extend(other.to_relay);
         self.to_tunnel.extend(other.to_tunnel);
         self.events.extend(other.events);
     }
+}
+
+/// Where a datagram goes (or came from).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    /// Over UDP, to or from this address.
+    Udp(SocketAddr),
+    /// Through the relay, to or from this device.
+    Relay(DeviceId),
 }
 
 /// Noteworthy changes, for the log.
@@ -68,6 +89,11 @@ pub enum Event {
     PeerError {
         peer: Ipv4Addr,
         error: String,
+    },
+    /// The peer's datagrams now go this way.
+    PathChanged {
+        peer: Ipv4Addr,
+        path: PathKind,
     },
 }
 
@@ -96,6 +122,14 @@ impl fmt::Display for Event {
                 "no handshake with {peer} for 90 s; waiting for traffic to it"
             ),
             Event::PeerError { peer, error } => write!(f, "{peer}: WireGuard error {error}"),
+            Event::PathChanged {
+                peer,
+                path: PathKind::Relay,
+            } => write!(f, "{peer} is not reachable directly: using the relay"),
+            Event::PathChanged {
+                peer,
+                path: PathKind::Direct,
+            } => write!(f, "{peer} is reached directly again"),
         }
     }
 }
@@ -166,6 +200,10 @@ pub struct PeerSpec {
     pub endpoint: Option<SocketAddr>,
     /// Seconds between keepalives, `None` when off.
     pub persistent_keepalive: Option<u16>,
+    /// The coordinator's id for the peer. With one, the peer may be
+    /// reached through the relay when the direct path fails; without one
+    /// (static test config) it is always direct.
+    pub device_id: Option<DeviceId>,
 }
 
 impl From<&PeerConfig> for PeerSpec {
@@ -175,6 +213,7 @@ impl From<&PeerConfig> for PeerSpec {
             address: p.address,
             endpoint: Some(p.endpoint),
             persistent_keepalive: p.persistent_keepalive,
+            device_id: None,
         }
     }
 }
@@ -197,6 +236,8 @@ pub struct PeerStatus {
     pub last_handshake: Option<Duration>,
     pub tx_bytes: usize,
     pub rx_bytes: usize,
+    /// Direct or through the relay.
+    pub path: PathKind,
 }
 
 impl PeerStatus {
@@ -209,8 +250,12 @@ impl PeerStatus {
         let endpoint = self
             .endpoint
             .map_or("an unknown address".to_string(), |e| e.to_string());
+        let path = match self.path {
+            PathKind::Direct => "direct",
+            PathKind::Relay => "relay",
+        };
         format!(
-            "peer {} at {endpoint}: {state}, sent {} B, received {} B",
+            "peer {} at {endpoint} ({path}): {state}, sent {} B, received {} B",
             self.address, self.tx_bytes, self.rx_bytes
         )
     }
@@ -238,6 +283,8 @@ struct Peer {
     /// What the config or the coordinator last said, for diffs.
     announced: Option<SocketAddr>,
     keepalive: Option<u16>,
+    device_id: Option<DeviceId>,
+    path: PathState,
     tunn: Tunn,
     connected: bool,
     expired: bool,
@@ -248,6 +295,14 @@ impl Peer {
         self.tunn
             .time_since_last_handshake()
             .is_some_and(|d| d < SESSION_LIFETIME)
+    }
+
+    /// Where datagrams for this peer go now, if anywhere.
+    fn route(&self) -> Option<Via> {
+        match (self.path.kind(), self.device_id) {
+            (PathKind::Relay, Some(id)) => Some(Via::Relay(id)),
+            _ => self.endpoint.map(Via::Udp),
+        }
     }
 }
 
@@ -261,6 +316,7 @@ pub struct Engine {
     next_index: usize,
     buf: Vec<u8>,
     drops: DropCounts,
+    timing: PathTiming,
 }
 
 impl Engine {
@@ -286,7 +342,13 @@ impl Engine {
             next_index: 0,
             buf: vec![0u8; BUF_LEN],
             drops: DropCounts::default(),
+            timing: PathTiming::default(),
         }
+    }
+
+    /// Changes the path timing (tests use short times).
+    pub fn set_path_timing(&mut self, timing: PathTiming) {
+        self.timing = timing;
     }
 
     /// This device's virtual IP.
@@ -306,10 +368,19 @@ impl Engine {
     }
 
     /// Adds a peer (replacing one with the same key or address) and starts
-    /// a handshake if it has a keepalive and an endpoint.
+    /// a handshake if it has a keepalive and a path (an endpoint, or the
+    /// relay when it has no endpoint).
     pub fn add_peer(&mut self, spec: PeerSpec) -> Output {
         let mut out = Output::default();
         let i = self.insert_peer(spec);
+        if let Some(peer) = self.peers.get(&i) {
+            if peer.path.kind() == PathKind::Relay {
+                out.events.push(Event::PathChanged {
+                    peer: peer.address,
+                    path: PathKind::Relay,
+                });
+            }
+        }
         self.initiate(i, &mut out);
         out
     }
@@ -341,6 +412,7 @@ impl Engine {
             && should_switch_endpoint(peer.endpoint, peer.session_live())
         {
             peer.endpoint = Some(endpoint);
+            peer.path.endpoint_changed(Instant::now());
             self.initiate(i, &mut out);
         }
         out
@@ -374,6 +446,7 @@ impl Engine {
                 address: p.address,
                 endpoint: p.announced,
                 persistent_keepalive: p.keepalive,
+                device_id: p.device_id,
             })
             .collect()
     }
@@ -397,27 +470,61 @@ impl Engine {
 
     /// A datagram received on the UDP socket from `src`.
     pub fn handle_datagram(&mut self, src: SocketAddr, datagram: &[u8]) -> Output {
-        let mut out = Output::default();
+        let i = self.peer_of_datagram(datagram);
+        self.receive(i, Via::Udp(src), datagram)
+    }
+
+    /// A datagram that device `from` sent through the relay. Only accepted
+    /// when it belongs to the peer with that device id.
+    pub fn handle_relayed(&mut self, from: DeviceId, datagram: &[u8]) -> Output {
+        let i = self
+            .peer_of_datagram(datagram)
+            .filter(|i| self.peers.get(i).is_some_and(|p| p.device_id == Some(from)));
+        self.receive(i, Via::Relay(from), datagram)
+    }
+
+    /// The peer a received datagram belongs to.
+    fn peer_of_datagram(&self, datagram: &[u8]) -> Option<usize> {
         let i = match self.table.route_datagram(datagram) {
             DatagramRoute::Peer(i) => Some(i),
             DatagramRoute::HandshakeInit => self.initiator_of(datagram),
             DatagramRoute::Drop => None,
         };
-        let Some(i) = i.filter(|i| self.peers.contains_key(i)) else {
+        i.filter(|i| self.peers.contains_key(i))
+    }
+
+    /// Decrypts a datagram of peer `i` that came `via` UDP or the relay,
+    /// learns from it (endpoint, path) and answers the same way.
+    fn receive(&mut self, i: Option<usize>, via: Via, datagram: &[u8]) -> Output {
+        let mut out = Output::default();
+        let Some(i) = i else {
             self.drops.unknown_datagram += 1;
             return out;
         };
-
-        let peer = self.peers.get_mut(&i).expect("checked above");
-        let step = step_of(
-            peer.tunn
-                .decapsulate(Some(src.ip()), datagram, &mut self.buf),
-        );
-        if authenticates_sender(datagram, &step) {
+        let now = Instant::now();
+        let src_ip = match via {
+            Via::Udp(src) => Some(src.ip()),
+            Via::Relay(_) => None,
+        };
+        let peer = self.peers.get_mut(&i).expect("checked by the caller");
+        let step = step_of(peer.tunn.decapsulate(src_ip, datagram, &mut self.buf));
+        let authenticated = authenticates_sender(datagram, &step);
+        let path_changed = match via {
+            Via::Udp(_) if proves_direct_path(datagram, &step) => peer.path.direct_proof(now),
+            Via::Relay(_) if authenticated => peer.path.relayed(now, &self.timing),
+            _ => false,
+        };
+        if path_changed {
+            out.events.push(Event::PathChanged {
+                peer: peer.address,
+                path: peer.path.kind(),
+            });
+        }
+        if let (Via::Udp(src), true) = (via, authenticated) {
             self.set_endpoint(i, src, &mut out);
         }
         let more = matches!(step, Step::Send(_));
-        self.apply(i, Some(src), step, &mut out);
+        self.apply(i, Some(via), step, &mut out);
         // boringtun: after WriteToNetwork, call again with an empty
         // datagram until Done, to flush packets queued during a handshake.
         if more {
@@ -427,17 +534,52 @@ impl Engine {
                 if !matches!(step, Step::Send(_)) {
                     break;
                 }
-                self.apply(i, Some(src), step, &mut out);
+                self.apply(i, Some(via), step, &mut out);
             }
         }
         self.note_connection(i, &mut out);
         out
     }
 
-    /// Runs the WireGuard timers (call every 100-250 ms): handshake retries,
-    /// rekeys and keepalives.
-    pub fn tick(&mut self) -> Output {
+    /// Moves peers between the direct path and the relay ([`PathState`])
+    /// as of `now`: a peer that just moved to the relay starts a handshake
+    /// through it; a peer on the relay gets a direct handshake (probe)
+    /// now and then. Called by [`Engine::tick`].
+    pub fn check_paths(&mut self, now: Instant) -> Output {
         let mut out = Output::default();
+        let timing = self.timing;
+        let indices: Vec<usize> = self.peers.keys().copied().collect();
+        for i in indices {
+            let peer = self.peers.get_mut(&i).expect("listed peer exists");
+            let has_endpoint = peer.endpoint.is_some();
+            let via = match peer.path.poll(now, has_endpoint, &timing) {
+                PathAction::Nothing => continue,
+                PathAction::SwitchedToRelay => {
+                    out.events.push(Event::PathChanged {
+                        peer: peer.address,
+                        path: PathKind::Relay,
+                    });
+                    if peer.keepalive.is_none() {
+                        continue;
+                    }
+                    None
+                }
+                PathAction::Probe => match peer.endpoint {
+                    Some(endpoint) => Some(Via::Udp(endpoint)),
+                    None => continue,
+                },
+            };
+            // A fresh initiation, even if one is in flight on the old path.
+            let step = step_of(peer.tunn.format_handshake_initiation(&mut self.buf, true));
+            self.apply(i, via, step, &mut out);
+        }
+        out
+    }
+
+    /// Runs the WireGuard timers (call every 100-250 ms): handshake retries,
+    /// rekeys and keepalives, and the path checks.
+    pub fn tick(&mut self) -> Output {
+        let mut out = self.check_paths(Instant::now());
         let indices: Vec<usize> = self.peers.keys().copied().collect();
         for i in indices {
             let peer = self.peers.get_mut(&i).expect("listed peer exists");
@@ -479,6 +621,7 @@ impl Engine {
                     last_handshake,
                     tx_bytes,
                     rx_bytes,
+                    path: p.path.kind(),
                 }
             })
             .collect()
@@ -511,6 +654,12 @@ impl Engine {
         );
         self.table
             .insert(i, spec.address, spec.public_key.to_bytes());
+        let path = PathState::new(
+            Instant::now(),
+            spec.device_id.is_some(),
+            spec.endpoint.is_some(),
+            &self.timing,
+        );
         self.peers.insert(
             i,
             Peer {
@@ -519,6 +668,8 @@ impl Engine {
                 endpoint: spec.endpoint,
                 announced: spec.endpoint,
                 keepalive: spec.persistent_keepalive,
+                device_id: spec.device_id,
+                path,
                 tunn,
                 connected: false,
                 expired: false,
@@ -539,13 +690,13 @@ impl Engine {
         }
     }
 
-    /// Sends a handshake initiation to a peer with a keepalive and an
-    /// endpoint (boringtun skips it while one is already in flight).
+    /// Sends a handshake initiation to a peer with a keepalive and a path
+    /// (boringtun skips it while one is already in flight).
     fn initiate(&mut self, i: usize, out: &mut Output) {
         let Some(peer) = self.peers.get_mut(&i) else {
             return;
         };
-        if peer.keepalive.is_none() || peer.endpoint.is_none() {
+        if peer.keepalive.is_none() || peer.route().is_none() {
             return;
         }
         let step = step_of(peer.tunn.format_handshake_initiation(&mut self.buf, false));
@@ -561,14 +712,18 @@ impl Engine {
         self.table.peer_by_key(&half.peer_static_public)
     }
 
-    fn apply(&mut self, i: usize, reply_to: Option<SocketAddr>, step: Step, out: &mut Output) {
+    /// Carries out one step for peer `i`; datagrams go `via` the given way
+    /// (an answer goes back the way its packet came), else the peer's
+    /// current route.
+    fn apply(&mut self, i: usize, via: Option<Via>, step: Step, out: &mut Output) {
         let Some(peer) = self.peers.get(&i) else {
             return;
         };
         match step {
             Step::Done => {}
-            Step::Send(bytes) => match reply_to.or(peer.endpoint) {
-                Some(dst) => out.to_network.push((dst, bytes)),
+            Step::Send(bytes) => match via.or_else(|| peer.route()) {
+                Some(Via::Udp(dst)) => out.to_network.push((dst, bytes)),
+                Some(Via::Relay(id)) => out.to_relay.push((id, bytes)),
                 None => self.drops.no_endpoint += 1,
             },
             Step::Deliver(bytes, _) => {
@@ -631,6 +786,18 @@ fn authenticates_sender(datagram: &[u8], step: &Step) -> bool {
         ),
         _ => false,
     }
+}
+
+/// True when `datagram`, received straight over UDP, proves the direct
+/// path works both ways: an authenticated handshake response (the answer
+/// to our own initiation) or data (the peer sends to us directly, so it
+/// hears us too). A handshake initiation alone proves only one way.
+fn proves_direct_path(datagram: &[u8], step: &Step) -> bool {
+    !matches!(step, Step::Error(_))
+        && matches!(
+            Tunn::parse_incoming_packet(datagram),
+            Ok(Packet::PacketData(_)) | Ok(Packet::HandshakeResponse(_))
+        )
 }
 
 #[cfg(test)]
@@ -978,6 +1145,7 @@ mod tests {
             address: LAPTOP,
             endpoint: Some(laptop_endpoint()),
             persistent_keepalive: Some(25),
+            device_id: None,
         });
         assert_eq!(out.to_network.len(), 1, "keepalive peer: handshake at once");
         assert_eq!(out.to_network[0].0, laptop_endpoint());
@@ -986,6 +1154,7 @@ mod tests {
             address: PC,
             endpoint: Some(pc_endpoint()),
             persistent_keepalive: None,
+            device_id: None,
         });
         assert!(out2.to_network.is_empty(), "no keepalive: wait for traffic");
 
@@ -1006,6 +1175,7 @@ mod tests {
             address: LAPTOP,
             endpoint: None,
             persistent_keepalive: Some(25),
+            device_id: None,
         });
         assert_eq!(out, Output::default());
         assert_eq!(pc.handle_tunnel_packet(&ping(PC, LAPTOP, 1)).to_network, []);
@@ -1016,6 +1186,7 @@ mod tests {
             address: PC,
             endpoint: Some(pc_endpoint()),
             persistent_keepalive: Some(25),
+            device_id: None,
         });
         shuttle(&mut pc, &mut laptop, laptop_endpoint(), out);
         assert_eq!(pc.status()[0].endpoint, Some(laptop_endpoint()));
@@ -1033,6 +1204,7 @@ mod tests {
             address: PHONE,
             endpoint: Some("192.168.1.30:41641".parse().unwrap()),
             persistent_keepalive: None,
+            device_id: None,
         });
         assert_eq!(pc.status().len(), 2);
 
@@ -1115,6 +1287,7 @@ mod tests {
             address: PHONE,
             endpoint: Some("192.168.1.30:41641".parse().unwrap()),
             persistent_keepalive: None,
+            device_id: None,
         };
 
         // The coordinator now lists the laptop (unchanged) and a phone.
@@ -1143,6 +1316,7 @@ mod tests {
             address: LAPTOP,
             endpoint: Some(laptop_endpoint()),
             persistent_keepalive: None,
+            device_id: None,
         });
         let peers = pc.announced_peers();
         assert_eq!(peers.len(), 1);
@@ -1158,19 +1332,266 @@ mod tests {
             last_handshake: Some(Duration::from_secs(12)),
             tx_bytes: 840,
             rx_bytes: 420,
+            path: PathKind::Direct,
         };
         assert_eq!(
             s.line(),
-            "peer 100.64.0.2 at 192.168.1.20:41641: connected, last handshake 12 s ago, \
+            "peer 100.64.0.2 at 192.168.1.20:41641 (direct): connected, last handshake 12 s ago, \
              sent 840 B, received 420 B"
         );
         let s = PeerStatus {
             last_handshake: None,
             endpoint: None,
+            path: PathKind::Relay,
             ..s
         };
         assert!(s.line().contains("waiting for handshake"));
-        assert!(s.line().contains("unknown address"));
+        assert!(s.line().contains("unknown address (relay)"));
+        assert_eq!(
+            Event::PathChanged {
+                peer: LAPTOP,
+                path: PathKind::Relay
+            }
+            .to_string(),
+            "100.64.0.2 is not reachable directly: using the relay"
+        );
+    }
+
+    // ------------------------------------------------------------ relay path
+
+    const PC_ID: DeviceId = DeviceId(1);
+    const LAPTOP_ID: DeviceId = DeviceId(2);
+
+    /// Two coordinator peers (device ids, keepalive) whose endpoints are
+    /// the usual ones; `udp_works` says whether UDP between them arrives.
+    fn relay_pair() -> (Engine, Engine) {
+        let pc_key = PrivateKey::generate();
+        let laptop_key = PrivateKey::generate();
+        let mut pc = Engine::empty(&pc_key, PC);
+        let mut laptop = Engine::empty(&laptop_key, LAPTOP);
+        pc.add_peer(PeerSpec {
+            public_key: laptop_key.public_key(),
+            address: LAPTOP,
+            endpoint: Some(laptop_endpoint()),
+            persistent_keepalive: Some(25),
+            device_id: Some(LAPTOP_ID),
+        });
+        laptop.add_peer(PeerSpec {
+            public_key: pc_key.public_key(),
+            address: PC,
+            endpoint: Some(pc_endpoint()),
+            persistent_keepalive: Some(25),
+            device_id: Some(PC_ID),
+        });
+        (pc, laptop)
+    }
+
+    /// Who sent a datagram in flight, and how.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Side {
+        Pc,
+        Laptop,
+    }
+
+    /// Delivers datagrams both ways (UDP only when `udp_works`) until both
+    /// sides are quiet; returns what each wrote to its adapter and every
+    /// event.
+    fn deliver_all(
+        pc: &mut Engine,
+        laptop: &mut Engine,
+        from: Side,
+        first: Output,
+        udp_works: bool,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Event>) {
+        type Queue = VecDeque<(Side, Via, Vec<u8>)>;
+        fn push(queue: &mut Queue, from: Side, out: Output) {
+            for (dst, b) in out.to_network {
+                queue.push_back((from, Via::Udp(dst), b));
+            }
+            for (id, b) in out.to_relay {
+                queue.push_back((from, Via::Relay(id), b));
+            }
+        }
+        let (mut pc_tun, mut laptop_tun) = (Vec::new(), Vec::new());
+        let mut events = first.events.clone();
+        let mut queue = Queue::new();
+        push(&mut queue, from, first);
+        let mut rounds = 0;
+        while let Some((from, via, bytes)) = queue.pop_front() {
+            rounds += 1;
+            assert!(rounds < 200, "packets keep bouncing");
+            let (to, engine, tun) = if from == Side::Pc {
+                (Side::Laptop, &mut *laptop, &mut laptop_tun)
+            } else {
+                (Side::Pc, &mut *pc, &mut pc_tun)
+            };
+            let out = match via {
+                Via::Udp(_) if !udp_works => continue,
+                Via::Udp(dst) => {
+                    let (src, expected) = if from == Side::Pc {
+                        (pc_endpoint(), laptop_endpoint())
+                    } else {
+                        (laptop_endpoint(), pc_endpoint())
+                    };
+                    assert_eq!(dst, expected);
+                    engine.handle_datagram(src, &bytes)
+                }
+                Via::Relay(id) => {
+                    assert_eq!(id, if from == Side::Pc { LAPTOP_ID } else { PC_ID });
+                    let sender = if from == Side::Pc { PC_ID } else { LAPTOP_ID };
+                    engine.handle_relayed(sender, &bytes)
+                }
+            };
+            tun.extend(out.to_tunnel.iter().cloned());
+            events.extend(out.events.iter().cloned());
+            push(&mut queue, to, out);
+        }
+        (pc_tun, laptop_tun, events)
+    }
+
+    fn path_of(engine: &Engine) -> PathKind {
+        engine.status()[0].path
+    }
+
+    #[test]
+    fn unreachable_peers_move_to_the_relay_and_talk_through_it() {
+        let (mut pc, mut laptop) = relay_pair();
+        let t0 = Instant::now();
+        assert_eq!(path_of(&pc), PathKind::Direct);
+        // Direct attempts go nowhere for 12 s.
+        assert_eq!(
+            pc.check_paths(t0 + Duration::from_secs(5)),
+            Output::default()
+        );
+
+        let out = pc.check_paths(t0 + Duration::from_secs(13));
+        assert_eq!(
+            out.events,
+            [Event::PathChanged {
+                peer: LAPTOP,
+                path: PathKind::Relay
+            }]
+        );
+        assert!(out.to_network.is_empty());
+        assert_eq!(out.to_relay.len(), 1, "handshake through the relay");
+        assert_eq!(out.to_relay[0].0, LAPTOP_ID);
+        assert_eq!(path_of(&pc), PathKind::Relay);
+
+        // The laptop answers through the relay and follows the PC there.
+        let (_, _, events) = deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        assert!(events.contains(&Event::PathChanged {
+            peer: PC,
+            path: PathKind::Relay
+        }));
+        assert!(events.contains(&Event::HandshakeComplete { peer: LAPTOP }));
+        assert_eq!(path_of(&laptop), PathKind::Relay);
+
+        // A ping each way, through the relay only.
+        let request = ping(PC, LAPTOP, 1);
+        let out = pc.handle_tunnel_packet(&request);
+        assert!(out.to_network.is_empty() && out.to_relay.len() == 1);
+        let (_, laptop_tun, _) = deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        assert_eq!(laptop_tun, [request]);
+        let reply = ping(LAPTOP, PC, 2);
+        let out = laptop.handle_tunnel_packet(&reply);
+        let (pc_tun, _, _) = deliver_all(&mut pc, &mut laptop, Side::Laptop, out, false);
+        assert_eq!(pc_tun, [reply]);
+        // Relayed packets never change the UDP endpoint.
+        assert_eq!(pc.status()[0].endpoint, Some(laptop_endpoint()));
+    }
+
+    #[test]
+    fn the_direct_path_is_probed_and_wins_back() {
+        let (mut pc, mut laptop) = relay_pair();
+        let t0 = Instant::now();
+        let out = pc.check_paths(t0 + Duration::from_secs(13));
+        deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        assert_eq!(path_of(&laptop), PathKind::Relay);
+
+        // 60 s later the PC tries a direct handshake, and now UDP works.
+        let later = t0 + Duration::from_secs(13 + 60);
+        let out = pc.check_paths(later);
+        assert!(out.to_relay.is_empty());
+        assert_eq!(out.to_network.len(), 1);
+        assert!(is_handshake_init(&out.to_network[0].1));
+        let (_, _, events) = deliver_all(&mut pc, &mut laptop, Side::Pc, out, true);
+        assert!(events.contains(&Event::PathChanged {
+            peer: LAPTOP,
+            path: PathKind::Direct
+        }));
+        assert!(events.contains(&Event::PathChanged {
+            peer: PC,
+            path: PathKind::Direct
+        }));
+        assert_eq!(path_of(&pc), PathKind::Direct);
+        assert_eq!(path_of(&laptop), PathKind::Direct);
+        let out = pc.handle_tunnel_packet(&ping(PC, LAPTOP, 3));
+        assert_eq!(out.to_network.len(), 1);
+        assert!(out.to_relay.is_empty());
+    }
+
+    #[test]
+    fn a_failed_probe_keeps_the_relay() {
+        let (mut pc, mut laptop) = relay_pair();
+        let t0 = Instant::now();
+        let out = pc.check_paths(t0 + Duration::from_secs(13));
+        deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        let out = pc.check_paths(t0 + Duration::from_secs(73));
+        deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        assert_eq!(path_of(&pc), PathKind::Relay);
+        // Data still flows through the relay.
+        let request = ping(PC, LAPTOP, 4);
+        let out = pc.handle_tunnel_packet(&request);
+        let (_, laptop_tun, _) = deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+        assert_eq!(laptop_tun, [request]);
+    }
+
+    #[test]
+    fn a_peer_without_endpoint_starts_on_the_relay() {
+        let laptop_key = PrivateKey::generate();
+        let mut pc = Engine::empty(&PrivateKey::generate(), PC);
+        let out = pc.add_peer(PeerSpec {
+            public_key: laptop_key.public_key(),
+            address: LAPTOP,
+            endpoint: None,
+            persistent_keepalive: Some(25),
+            device_id: Some(LAPTOP_ID),
+        });
+        assert_eq!(
+            out.events,
+            [Event::PathChanged {
+                peer: LAPTOP,
+                path: PathKind::Relay
+            }]
+        );
+        assert_eq!(out.to_relay.len(), 1);
+        assert!(is_handshake_init(&out.to_relay[0].1));
+        assert_eq!(pc.status()[0].path, PathKind::Relay);
+    }
+
+    #[test]
+    fn relayed_datagrams_must_come_from_the_peers_device() {
+        let (mut pc, mut laptop) = relay_pair();
+        let t0 = Instant::now();
+        let out = laptop.check_paths(t0 + Duration::from_secs(13));
+        let init = out.to_relay[0].1.clone();
+        // Claimed by another device: dropped.
+        assert_eq!(pc.handle_relayed(DeviceId(7), &init), Output::default());
+        assert_eq!(pc.drops().unknown_datagram, 1);
+        // From the right device: answered through the relay.
+        let answer = pc.handle_relayed(LAPTOP_ID, &init);
+        assert_eq!(answer.to_relay.len(), 1);
+        assert_eq!(answer.to_relay[0].0, LAPTOP_ID);
+        assert!(answer.to_network.is_empty());
+    }
+
+    #[test]
+    fn static_peers_never_use_the_relay() {
+        let (mut pc, _) = pair(Some(25));
+        pc.start();
+        let out = pc.check_paths(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(out, Output::default());
+        assert_eq!(path_of(&pc), PathKind::Direct);
     }
 
     #[test]

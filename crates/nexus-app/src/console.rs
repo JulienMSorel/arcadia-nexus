@@ -7,11 +7,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 use nexus_core::config::Config;
+use nexus_core::proto::relay::RefuseReason;
 use nexus_core::proto::ErrorCode;
 use nexus_net::adapter::ADAPTER_NAME;
 use nexus_net::agent::NoEndpoint;
 use nexus_net::engine::Event;
-use nexus_net::{AgentEvent, CoordError, Identity, Notice, TunnelError};
+use nexus_net::{AgentEvent, CoordError, Identity, Notice, PathKind, RelayEvent, TunnelError};
 
 use crate::i18n::Texts;
 use crate::store::{PeersFile, StoreError};
@@ -93,6 +94,15 @@ fn endpoint_text(t: &Texts, endpoint: Option<SocketAddr>) -> String {
     endpoint.map_or_else(|| t.t("agent.status.endpoint_unknown"), |e| e.to_string())
 }
 
+/// `direct` or `relay` (`directo` / `relay`).
+pub fn path_text(t: &Texts, path: Option<PathKind>) -> String {
+    t.t(match path {
+        Some(PathKind::Direct) => "agent.path.direct",
+        Some(PathKind::Relay) => "agent.path.relay",
+        None => "agent.path.unknown",
+    })
+}
+
 /// What the running agent prints for a notice (nothing for some).
 /// `names` maps virtual IPs to device names; `config_path` is named in
 /// hints about `advertised_endpoint`.
@@ -130,6 +140,34 @@ pub fn notice_lines(
                 "agent.run.peer_error",
                 &[("ip", &ip(peer)), ("detail", error)],
             ),
+            Event::PathChanged {
+                peer,
+                path: PathKind::Relay,
+            } => t.tf("agent.run.path_relay", &[("ip", &ip(peer))]),
+            Event::PathChanged {
+                peer,
+                path: PathKind::Direct,
+            } => t.tf("agent.run.path_direct", &[("ip", &ip(peer))]),
+        },
+        Notice::Relay(event) => match event {
+            RelayEvent::Connected => t.t("agent.relay.connected"),
+            RelayEvent::Disconnected { error, retry_in } => t.tf(
+                "agent.relay.down",
+                &[
+                    ("detail", &coord_error(t, error)),
+                    ("secs", &retry_in.as_secs().to_string()),
+                ],
+            ),
+            RelayEvent::Refused {
+                to,
+                reason: RefuseReason::NotAllowed,
+            } => t.tf("agent.relay.not_allowed", &[("id", &to.to_string())]),
+            // The other device is off or not connected to the relay yet:
+            // normal, and the handshake retries say enough.
+            RelayEvent::Refused {
+                reason: RefuseReason::Offline,
+                ..
+            } => return Vec::new(),
         },
         Notice::Status { peers, .. } => {
             if peers.is_empty() {
@@ -140,6 +178,7 @@ pub fn notice_lines(
                 let name = names.get(&p.address).map_or("?", String::as_str);
                 let endpoint = endpoint_text(t, p.endpoint);
                 let address = ip(&p.address);
+                let path = path_text(t, Some(p.path));
                 lines.push(match p.last_handshake {
                     Some(ago) => t.tf(
                         "agent.run.peer_connected",
@@ -147,6 +186,7 @@ pub fn notice_lines(
                             ("name", name),
                             ("ip", &address),
                             ("endpoint", &endpoint),
+                            ("path", &path),
                             ("time", &duration(t, ago.as_secs())),
                             ("tx", &p.tx_bytes.to_string()),
                             ("rx", &p.rx_bytes.to_string()),
@@ -154,7 +194,12 @@ pub fn notice_lines(
                     ),
                     None => t.tf(
                         "agent.run.peer_waiting",
-                        &[("name", name), ("ip", &address), ("endpoint", &endpoint)],
+                        &[
+                            ("name", name),
+                            ("ip", &address),
+                            ("endpoint", &endpoint),
+                            ("path", &path),
+                        ],
                     ),
                 });
             }
@@ -295,6 +340,7 @@ pub fn status_lines(
                 ("name", &p.peer.name),
                 ("ip", &p.peer.virtual_ip.to_string()),
                 ("endpoint", &endpoint_text(t, p.peer.endpoint)),
+                ("path", &path_text(t, p.peer.path)),
                 ("handshake", &handshake),
             ],
         ));
@@ -450,6 +496,7 @@ mod tests {
                 last_handshake: Some(Duration::from_secs(12)),
                 tx_bytes: 840,
                 rx_bytes: 420,
+                path: PathKind::Relay,
             }],
             drops: DropCounts::default(),
         };
@@ -457,7 +504,7 @@ mod tests {
         assert_eq!(out[0], "Peers:");
         assert_eq!(
             out[1],
-            "  Laptop 100.64.0.2 at address unknown: connected, last handshake 12 s ago, \
+            "  Laptop 100.64.0.2 at address unknown (relay): connected, last handshake 12 s ago, \
              sent 840 B, received 420 B"
         );
         let empty = Notice::Status {
@@ -503,6 +550,7 @@ mod tests {
                 public_key: PrivateKey::from_bytes([1; 32]).public_key(),
                 virtual_ip: Ipv4Addr::new(100, 64, 0, 1),
                 endpoint: Some("203.0.113.1:41641".parse().unwrap()),
+                path: Some(PathKind::Direct),
             }],
             990,
         );
@@ -512,7 +560,67 @@ mod tests {
         assert_eq!(out[4], "Pares:");
         assert_eq!(
             out[5],
-            "  PC  100.64.0.1  203.0.113.1:41641  último handshake: hace 10 min"
+            "  PC  100.64.0.1  203.0.113.1:41641  directo  último handshake: hace 10 min"
         );
+        peers.peers[0].peer.path = Some(PathKind::Relay);
+        let out = status_lines(&en(), Some(&config), Some(&device), &peers, 1000);
+        assert_eq!(
+            out[5],
+            "  PC  100.64.0.1  203.0.113.1:41641  relay  last handshake: 10 min ago"
+        );
+        peers.peers[0].peer.path = None;
+        let out = status_lines(&en(), Some(&config), Some(&device), &peers, 1000);
+        assert!(out[5].contains("path unknown"), "{}", out[5]);
+    }
+
+    #[test]
+    fn relay_notices_read_well() {
+        let pc = Ipv4Addr::new(100, 64, 0, 1);
+        let to_relay = lines(
+            &en(),
+            Notice::Engine(Event::PathChanged {
+                peer: pc,
+                path: PathKind::Relay,
+            }),
+        );
+        assert!(to_relay[0].starts_with("100.64.0.1 is not reachable directly"));
+        assert!(lines(
+            &es(),
+            Notice::Engine(Event::PathChanged {
+                peer: pc,
+                path: PathKind::Direct,
+            })
+        )[0]
+        .contains("directamente"));
+        assert_eq!(
+            lines(&es(), Notice::Relay(RelayEvent::Connected)),
+            ["Conectado al relay."]
+        );
+        let down = lines(
+            &en(),
+            Notice::Relay(RelayEvent::Disconnected {
+                error: CoordError::Io("reset".into()),
+                retry_in: Duration::from_secs(4),
+            }),
+        );
+        assert!(down[0].contains("4 s") && down[0].contains("Direct tunnels keep working"));
+        assert_eq!(
+            lines(
+                &en(),
+                Notice::Relay(RelayEvent::Refused {
+                    to: DeviceId(2),
+                    reason: RefuseReason::NotAllowed,
+                })
+            ),
+            ["The relay refused to forward to device #2: this device may not reach it."]
+        );
+        assert!(lines(
+            &en(),
+            Notice::Relay(RelayEvent::Refused {
+                to: DeviceId(2),
+                reason: RefuseReason::Offline,
+            })
+        )
+        .is_empty());
     }
 }
