@@ -307,10 +307,7 @@ fn worker(shared: Arc<Shared>, queue: Receiver<Outgoing>) {
 /// One connection: connect, upgrade, then write queued datagrams here
 /// while a reader thread delivers what comes in. `Ok` only when stopped;
 /// the error says whether the connection had come up.
-fn session(
-    shared: &Arc<Shared>,
-    queue: &Receiver<Outgoing>,
-) -> Result<(), (bool, CoordError)> {
+fn session(shared: &Arc<Shared>, queue: &Receiver<Outgoing>) -> Result<(), (bool, CoordError)> {
     let not_up = |e| (false, e);
     let mut stream = shared.coord.connect_tls().map_err(not_up)?;
     let request = upgrade_request(&shared.coord.address(), &shared.secret);
