@@ -889,6 +889,8 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "getrandom 0.4.3",
+ "hyper",
+ "hyper-util",
  "nexus-core",
  "rcgen",
  "rusqlite",

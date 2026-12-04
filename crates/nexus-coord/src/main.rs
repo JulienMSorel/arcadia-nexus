@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use nexus_coord::cli::{self, Command, Common};
 use nexus_coord::i18n::{self, Texts};
+use nexus_coord::relay::RelayLog;
 use nexus_coord::store::{Store, StoreError};
 use nexus_coord::{console, server, tls};
 use nexus_core::device::Role;
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
         }
         Command::Serve { common, listen } => {
             let t = texts(common.lang);
-            run_serve(&t, common, *listen).map_err(|e| (t, e))
+            run_serve(&t, texts(common.lang), common, *listen).map_err(|e| (t, e))
         }
         Command::Invite { common, role } => {
             let t = texts(common.lang);
@@ -158,7 +159,13 @@ fn run_devices(t: &Texts, common: &Common) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn run_serve(t: &Texts, common: &Common, listen: std::net::SocketAddr) -> Result<(), BoxError> {
+/// Runs the API and the relay; relay events are printed with `log_texts`.
+fn run_serve(
+    t: &Texts,
+    log_texts: Texts,
+    common: &Common,
+    listen: std::net::SocketAddr,
+) -> Result<(), BoxError> {
     println!("{}", banner(t));
     let dir = data_dir(common);
     let material = open_tls(t, &dir)?;
@@ -179,7 +186,9 @@ fn run_serve(t: &Texts, common: &Common, listen: std::net::SocketAddr) -> Result
                 stop.graceful_shutdown(Some(Duration::from_secs(5)));
             }
         });
-        server::serve(listener, store, &material, handle)?.await
+        let log: RelayLog =
+            Arc::new(move |event| println!("{}", console::relay_line(&log_texts, &event)));
+        server::serve_with_log(listener, store, &material, handle, log)?.await
     })?;
     Ok(())
 }
