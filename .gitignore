@@ -7,3 +7,10 @@
 *.token
 /local/
 .env
+# Coordinator data (database, certificate) if run with a folder in the repo
+coordinator-data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.crt
