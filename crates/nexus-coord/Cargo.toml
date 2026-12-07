@@ -20,10 +20,17 @@ nexus-core.workspace = true
 rcgen = "0.14"
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Outbound HTTPS (DuckDNS, port check, P1-06) trusts the operating
+# system's certificate store: rustls-native-certs is Apache-2.0 OR ISC OR
+# MIT (on Windows it reads the store through schannel, MIT). Not
+# webpki-roots (its root list is CDLA-Permissive, not on CLAUDE.md's list).
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 sys-locale = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "sync", "time"] }
+toml = "1.0.7"
 
 [dev-dependencies]
 tempfile = "3"

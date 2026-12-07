@@ -35,7 +35,7 @@ pub struct TlsMaterial {
 /// no post-quantum key exchange; the alternative (aws-lc-rs) carries
 /// OpenSSL-licensed code that is outside the licences this repo accepts.
 #[allow(deprecated)]
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

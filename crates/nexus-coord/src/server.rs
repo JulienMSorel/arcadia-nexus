@@ -22,6 +22,7 @@ use hyper_util::rt::TokioIo;
 use nexus_core::proto::{self, DeviceRecord, ErrorCode};
 
 use crate::api;
+use crate::outside::{self, DuckDnsRecord, TcpRecord, UdpRecord, KEY_DUCKDNS, KEY_TCP, KEY_UDP};
 use crate::relay::{self, RelayHub, RelayLog};
 use crate::store::{Store, StoreError};
 use crate::tls::{self, TlsMaterial};
@@ -32,11 +33,32 @@ const BODY_LIMIT: usize = 16 * 1024;
 /// Time a client gets for the TLS handshake and for its first request.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// What every handler can reach: the store and the relay connections.
+/// The ports `GET /v1/server` shows before anything was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutsidePorts {
+    /// TCP port checked from outside (API and relay).
+    pub tcp: u16,
+    /// UDP WireGuard port of the host's agent.
+    pub udp: u16,
+}
+
+impl OutsidePorts {
+    /// TCP = the port the listener is bound to, UDP = 41641.
+    pub fn for_listener(listener: &std::net::TcpListener) -> Self {
+        Self {
+            tcp: listener.local_addr().map_or(8443, |a| a.port()),
+            udp: nexus_core::config::DEFAULT_WIREGUARD_PORT,
+        }
+    }
+}
+
+/// What every handler can reach: the store, the relay connections and the
+/// ports shown in `/v1/server`.
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
     relay: Arc<RelayHub>,
+    ports: OutsidePorts,
 }
 
 impl FromRef<AppState> for Arc<Store> {
@@ -140,15 +162,70 @@ async fn peers(
     Ok(Json(proto::PeersResponse::for_device(&me, &all)))
 }
 
+/// `PUT /v1/endpoint`. Evidence of a direct session from outside
+/// (`direct_outside`) is kept when [`outside::accept_evidence`] allows it
+/// (an owner device on the coordinator's host); otherwise it is ignored,
+/// never an error.
 async fn set_endpoint(
     State(store): State<Arc<Store>>,
     Caller(me): Caller,
+    ConnectInfo(source): ConnectInfo<SocketAddr>,
     body: Result<Json<proto::EndpointRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     let Json(req) = body.map_err(|_| ApiError(ErrorCode::BadJson))?;
     let endpoint = api::validate_endpoint(&req.endpoint)?;
-    db(&store, move |s| s.set_endpoint(me.device_id, endpoint)).await?;
+    let source = api::canonical_addr(source).ip();
+    db(&store, move |s| {
+        s.set_endpoint(me.device_id, endpoint)?;
+        if let Some(evidence) = req.direct_outside {
+            let duck = s.server_record::<DuckDnsRecord>(KEY_DUCKDNS)?;
+            let tcp = s.server_record::<TcpRecord>(KEY_TCP)?;
+            let public_ip = outside::public_ip(duck.as_ref(), tcp.as_ref());
+            let devices = s.devices()?;
+            let now = unix_now();
+            if let Some(record) =
+                outside::accept_evidence(&me, source, endpoint, public_ip, &evidence, &devices, now)
+            {
+                s.set_server_record(KEY_UDP, &record)?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/server`: DuckDNS name, public IP and the outside port checks.
+/// Owner devices only: a guest gets `forbidden` (403).
+async fn server_status(
+    State(state): State<AppState>,
+    Caller(me): Caller,
+) -> Result<Json<proto::server::ServerStatus>, ApiError> {
+    if me.role != nexus_core::device::Role::Owner {
+        return Err(ApiError(ErrorCode::Forbidden));
+    }
+    let ports = state.ports;
+    let status = db(&state.store, move |s| {
+        let duck = s.server_record::<DuckDnsRecord>(KEY_DUCKDNS)?;
+        let tcp = s.server_record::<TcpRecord>(KEY_TCP)?;
+        let udp = s.server_record::<UdpRecord>(KEY_UDP)?;
+        Ok(outside::server_status(
+            duck.as_ref(),
+            tcp.as_ref(),
+            udp.as_ref(),
+            ports.tcp,
+            ports.udp,
+            unix_now(),
+        ))
+    })
+    .await?;
+    Ok(Json(status))
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 async fn whoami(
@@ -196,8 +273,9 @@ async fn not_found() -> ApiError {
     ApiError(ErrorCode::NotFound)
 }
 
-/// The API routes over `store`, with relay connections kept in `relay`.
-pub fn router(store: Arc<Store>, relay: Arc<RelayHub>) -> Router {
+/// The API routes over `store`, with relay connections kept in `relay`;
+/// `/v1/server` shows `ports` until they are checked.
+pub fn router(store: Arc<Store>, relay: Arc<RelayHub>, ports: OutsidePorts) -> Router {
     Router::new()
         .route(proto::path::INFO, get(info))
         .route(proto::path::REGISTER, post(register))
@@ -205,9 +283,14 @@ pub fn router(store: Arc<Store>, relay: Arc<RelayHub>) -> Router {
         .route(proto::path::ENDPOINT, put(set_endpoint))
         .route(proto::path::WHOAMI, get(whoami))
         .route(proto::path::RELAY, get(relay_upgrade))
+        .route(proto::path::SERVER, get(server_status))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
-        .with_state(AppState { store, relay })
+        .with_state(AppState {
+            store,
+            relay,
+            ports,
+        })
 }
 
 /// [`serve_with_log`] without relay log lines.
@@ -231,6 +314,20 @@ pub fn serve_with_log(
     handle: Handle<SocketAddr>,
     log: RelayLog,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
+    let ports = OutsidePorts::for_listener(&listener);
+    serve_with_options(listener, store, tls, handle, log, ports)
+}
+
+/// [`serve_with_log`] with the ports `/v1/server` shows before the first
+/// check (from `coordinator.toml`).
+pub fn serve_with_options(
+    listener: std::net::TcpListener,
+    store: Arc<Store>,
+    tls: &TlsMaterial,
+    handle: Handle<SocketAddr>,
+    log: RelayLog,
+    ports: OutsidePorts,
+) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
     let config = RustlsConfig::from_config(tls::server_config(tls)?);
     let acceptor = RustlsAcceptor::new(config).handshake_timeout(CLIENT_TIMEOUT);
     let mut server = axum_server::from_tcp(listener)?
@@ -246,5 +343,5 @@ pub fn serve_with_log(
         .http1()
         .header_read_timeout(CLIENT_TIMEOUT);
     let hub = Arc::new(RelayHub::new(log));
-    Ok(server.serve(router(store, hub).into_make_service_with_connect_info::<SocketAddr>()))
+    Ok(server.serve(router(store, hub, ports).into_make_service_with_connect_info::<SocketAddr>()))
 }

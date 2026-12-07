@@ -506,6 +506,10 @@ impl Shared {
                 self.fetch_roles(now);
                 self.save_status();
             }
+            Notice::Agent(AgentEvent::Server(server)) => {
+                self.tracker.server(server);
+                self.save_status();
+            }
             Notice::Agent(AgentEvent::SyncFailed { .. }) => {
                 self.tracker.sync_failed(now);
                 self.save_status();

@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use nexus_core::device::{DeviceId, Role};
+use nexus_core::proto::server::{DuckDnsResult, PortCheck, PortState};
 
 use crate::i18n::Texts;
-use crate::status::{PathKind, StatusFile, CONNECTED_WITHIN_SECS};
+use crate::status::{PathKind, ServerState, StatusFile, CONNECTED_WITHIN_SECS};
 
 /// Minecraft's port: a guest with only this port is "Minecraft only".
 pub const MINECRAFT_PORT: u16 = 25565;
@@ -456,14 +457,48 @@ pub fn band(t: &Texts, status: Option<&StatusFile>, now: u64) -> Band {
     };
     let mut lines = Vec::new();
     let mut title = t.t(title);
-    // P1-06 fills `server`: the PC's DuckDNS name and the outside check.
+    let mut dot = dot;
+    // The coordinator host (owner devices): DuckDNS name, public IP and
+    // the outside port checks; unknown parts are left out.
     if let Some(server) = &s.server {
         if c.reachable == Some(true) {
             title = t.t("app.band.server_active");
         }
-        if let Some(name) = server.duckdns_name.as_deref().filter(|n| !n.is_empty()) {
-            lines.push(name.to_string());
+        lines.extend(server_lines(t, server, now));
+        let tcp_closed = server
+            .tcp
+            .as_ref()
+            .is_some_and(|p| p.state == PortState::Closed);
+        if tcp_closed && dot == Dot::Ok {
+            dot = Dot::Warn;
         }
+    }
+    lines.extend(last);
+    Band { dot, title, lines }
+}
+
+/// The band's lines about the coordinator host: "example.duckdns.org ·
+/// 203.0.113.7", a DuckDNS problem, and "2 puertos abiertos, comprobado
+/// hace 5 min" (or one line per port whose state is known).
+pub fn server_lines(t: &Texts, server: &ServerState, now: u64) -> Vec<String> {
+    let mut lines = Vec::new();
+    let name = server.duckdns_name.as_deref().filter(|n| !n.is_empty());
+    match (name, server.public_ip) {
+        (Some(name), Some(ip)) => lines.push(format!("{name} · {ip}")),
+        (Some(name), None) => lines.push(name.to_string()),
+        (None, Some(ip)) => lines.push(t.tf("app.band.public_ip", &[("ip", &ip.to_string())])),
+        (None, None) => {}
+    }
+    match server.duckdns.map(|d| d.result) {
+        Some(DuckDnsResult::Ko) => lines.push(t.t("app.band.duckdns_ko")),
+        Some(DuckDnsResult::Error) => lines.push(t.t("app.band.duckdns_error")),
+        _ => {}
+    }
+
+    let when = |at: Option<i64>| at.map(|at| since(t, at.max(0) as u64, now));
+    let ports: Vec<&PortCheck> = [&server.tcp, &server.udp].into_iter().flatten().collect();
+    if ports.is_empty() {
+        // An older agent's file: only the counts.
         if let (Some(open), Some(total), Some(at)) =
             (server.ports_open, server.ports_total, server.checked)
         {
@@ -484,9 +519,38 @@ pub fn band(t: &Texts, status: Option<&StatusFile>, now: u64) -> Band {
                 )
             });
         }
+        return lines;
     }
-    lines.extend(last);
-    Band { dot, title, lines }
+    let all_open = ports.iter().all(|p| p.state == PortState::Open);
+    if all_open {
+        let oldest = ports.iter().filter_map(|p| p.checked).min();
+        if let Some(when) = when(oldest) {
+            lines.push(t.tf(
+                "app.band.ports_all",
+                &[("n", &ports.len().to_string()), ("when", &when)],
+            ));
+        }
+        return lines;
+    }
+    for (proto, port) in [("TCP", &server.tcp), ("UDP", &server.udp)] {
+        let Some(p) = port else { continue };
+        let key = match p.state {
+            PortState::Open => "app.band.port_open",
+            PortState::Closed => "app.band.port_closed",
+            PortState::Unknown => continue,
+        };
+        if let Some(when) = when(p.checked) {
+            lines.push(t.tf(
+                key,
+                &[
+                    ("proto", proto),
+                    ("port", &p.port.to_string()),
+                    ("when", &when),
+                ],
+            ));
+        }
+    }
+    lines
 }
 
 /// The tray's status line.
@@ -790,6 +854,7 @@ mod tests {
             ports_open: Some(2),
             ports_total: Some(2),
             checked: Some(NOW - 300),
+            ..ServerState::default()
         });
         let server = band(&t, Some(&s), NOW);
         assert_eq!(server.title, "Servidor activo");
@@ -811,6 +876,103 @@ mod tests {
         let stale = band(&t, Some(&s), NOW);
         assert_eq!(stale.title, "Servicio de red detenido");
         assert_eq!(stale.lines, ["Última actualización hace 10 min"]);
+    }
+
+    fn port(port: u16, state: PortState, ago: Option<u64>, via: Option<&str>) -> PortCheck {
+        PortCheck {
+            port,
+            state,
+            checked: ago.map(|a| (NOW - a) as i64),
+            via: via.map(String::from),
+        }
+    }
+
+    /// The block the agent writes from `/v1/server`.
+    fn server(tcp: PortCheck, udp: PortCheck) -> ServerState {
+        use nexus_core::proto::server::{DuckDnsStatus, ServerStatus};
+        ServerState::from_status(&ServerStatus {
+            duckdns_name: Some("example.duckdns.org".into()),
+            public_ip: Some("203.0.113.7".parse().unwrap()),
+            duckdns: Some(DuckDnsStatus {
+                result: DuckDnsResult::Ok,
+                checked: (NOW - 60) as i64,
+            }),
+            tcp,
+            udp,
+        })
+    }
+
+    #[test]
+    fn status_band_from_the_server_status() {
+        let t = es();
+        let mut s = mockup(Role::Owner);
+
+        // Like the mockup: name (and public IP), both ports open.
+        s.server = Some(server(
+            port(8443, PortState::Open, Some(300), None),
+            port(41641, PortState::Open, Some(120), Some("Arcadia_Laptop")),
+        ));
+        let b = band(&t, Some(&s), NOW);
+        assert_eq!(b.dot, Dot::Ok);
+        assert_eq!(b.title, "Servidor activo");
+        assert_eq!(
+            b.lines,
+            [
+                "example.duckdns.org · 203.0.113.7",
+                "2 puertos abiertos, comprobado hace 5 min",
+                "Última sincronización hace 10 s"
+            ]
+        );
+
+        // UDP not verified yet: hidden; TCP shown on its own.
+        s.server = Some(server(
+            port(8443, PortState::Open, Some(300), None),
+            PortCheck::unknown(41641),
+        ));
+        assert_eq!(
+            band(&t, Some(&s), NOW).lines[1],
+            "TCP 8443 abierto, comprobado hace 5 min"
+        );
+        assert_eq!(
+            band(&en(), Some(&s), NOW).lines[1],
+            "TCP 8443 open, checked 5 min ago"
+        );
+
+        // TCP closed: a warning dot and the closed port named.
+        s.server = Some(server(
+            port(8443, PortState::Closed, Some(60), None),
+            port(41641, PortState::Open, Some(120), Some("Arcadia_Laptop")),
+        ));
+        let b = band(&t, Some(&s), NOW);
+        assert_eq!(b.dot, Dot::Warn);
+        assert_eq!(b.lines[1], "TCP 8443 cerrado, comprobado hace 1 min");
+        assert_eq!(b.lines[2], "UDP 41641 abierto, comprobado hace 2 min");
+
+        // Nothing known: only the name; no DuckDNS: the public IP.
+        let mut bare = server(PortCheck::unknown(8443), PortCheck::unknown(41641));
+        bare.public_ip = None;
+        s.server = Some(bare.clone());
+        assert_eq!(
+            band(&t, Some(&s), NOW).lines,
+            ["example.duckdns.org", "Última sincronización hace 10 s"]
+        );
+        bare.duckdns_name = None;
+        bare.duckdns = None;
+        bare.public_ip = Some("203.0.113.7".parse().unwrap());
+        s.server = Some(bare.clone());
+        assert_eq!(band(&t, Some(&s), NOW).lines[0], "IP pública 203.0.113.7");
+        bare.public_ip = None;
+        s.server = Some(bare);
+        let b = band(&t, Some(&s), NOW);
+        assert_eq!(b.title, "Servidor activo");
+        assert_eq!(b.lines, ["Última sincronización hace 10 s"]);
+
+        // DuckDNS refused the update: said in the band.
+        let mut ko = server(PortCheck::unknown(8443), PortCheck::unknown(41641));
+        ko.duckdns.as_mut().unwrap().result = DuckDnsResult::Ko;
+        s.server = Some(ko);
+        let lines = band(&en(), Some(&s), NOW).lines;
+        assert_eq!(lines[1], en().t("app.band.duckdns_ko"));
     }
 
     #[test]

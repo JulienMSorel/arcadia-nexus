@@ -245,7 +245,8 @@ pub fn notice_lines(
             AgentEvent::PeersSkipped(n) => {
                 t.tf("agent.run.peers_skipped", &[("count", &n.to_string())])
             }
-            AgentEvent::PeersSynced(_) => return Vec::new(),
+            // Both go to status.json (the window), not to the console.
+            AgentEvent::PeersSynced(_) | AgentEvent::Server(_) => return Vec::new(),
             AgentEvent::EndpointReported(e) => t.tf(
                 "agent.run.endpoint_reported",
                 &[("endpoint", &e.to_string())],

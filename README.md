@@ -62,6 +62,27 @@ The service runs the same agent as `run` and writes `status.json`
 (public data only) for the window. Details:
 [docs/ONBOARDING.md, section 6.4](docs/ONBOARDING.md#64-window-tray-icon-and-service-p1-07).
 
+## DuckDNS name and outside port check
+
+The coordinator keeps a DuckDNS name pointed at the PC's public IP
+(every 5 min) and checks from outside that TCP 8443 answers (a public
+port-check service, ifconfig.co by default, at start and every 30 min;
+configurable or off in `coordinator.toml`). UDP 41641 cannot be tested
+by a public service: it shows open once one of your devices has
+connected directly from outside. The window's status band shows the
+name, the public IP and the ports on your own devices:
+
+```
+ArcadiaNexusCoord.exe duckdns set --domain example --token 00000000-0000-0000-0000-000000000000
+ArcadiaNexusCoord.exe status [--check]
+ArcadiaNexusCoord.exe duckdns status | clear
+```
+
+The token stays in `duckdns.toml` in the coordinator's data folder,
+readable only by you, administrators and SYSTEM, and is never printed in
+full. Steps:
+[docs/ONBOARDING.md, section 6.5](docs/ONBOARDING.md#65-duckdns-name-and-outside-port-check-p1-06).
+
 Fonts: Cinzel, Inter, Space Grotesk, Sofia Sans Condensed and Instrument
 Sans are bundled assets from google/fonts under the SIL Open Font
 License 1.1 (`crates/nexus-app/assets/fonts/`, each with its licence

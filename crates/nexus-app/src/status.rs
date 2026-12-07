@@ -9,10 +9,11 @@
 //! comes in as Unix seconds) and unit tested.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use nexus_core::device::{DeviceId, Role};
+use nexus_core::proto::server::{DuckDnsStatus, PortCheck, PortState, ServerStatus};
 use nexus_net::engine::PeerStatus;
 use nexus_net::KnownPeer;
 use serde::{Deserialize, Serialize};
@@ -62,16 +63,52 @@ pub struct CoordinatorState {
     pub last_attempt: Option<u64>,
 }
 
-/// The PC's public name and outside port check. Filled by P1-06 (DuckDNS
-/// updater and port check); `None` until then, and the window hides it.
+/// The coordinator host's public name, public IP and outside port checks
+/// (`GET /v1/server`, fetched by owner devices at every sync). `None` on
+/// guests and with older coordinators; the window hides what is unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerState {
+    /// `example.duckdns.org`, `None` when DuckDNS is not set up.
     pub duckdns_name: Option<String>,
+    /// Ports known to be open (of `ports_total`).
     pub ports_open: Option<u32>,
     pub ports_total: Option<u32>,
-    /// Last outside check (Unix seconds).
+    /// Oldest check among the ports with a known state (Unix seconds).
     pub checked: Option<u64>,
+    /// The host's public IP, when known.
+    pub public_ip: Option<IpAddr>,
+    /// The last DuckDNS update (`ok`, `ko`, `error`) and when.
+    pub duckdns: Option<DuckDnsStatus>,
+    /// TCP (API and relay, 8443) from outside.
+    pub tcp: Option<PortCheck>,
+    /// UDP (WireGuard, 41641): open with evidence, else unknown.
+    pub udp: Option<PortCheck>,
+}
+
+impl ServerState {
+    /// The file's block from the coordinator's answer.
+    pub fn from_status(s: &ServerStatus) -> Self {
+        let known: Vec<&PortCheck> = s
+            .ports()
+            .into_iter()
+            .filter(|p| p.state != PortState::Unknown)
+            .collect();
+        ServerState {
+            duckdns_name: s.duckdns_name.clone(),
+            ports_open: Some(s.ports_open()),
+            ports_total: Some(s.ports().len() as u32),
+            checked: known
+                .iter()
+                .filter_map(|p| p.checked)
+                .min()
+                .map(|t| t.max(0) as u64),
+            public_ip: s.public_ip,
+            duckdns: s.duckdns,
+            tcp: Some(s.tcp.clone()),
+            udp: Some(s.udp.clone()),
+        }
+    }
 }
 
 /// One peer.
@@ -223,6 +260,11 @@ impl Tracker {
         c.reachable = Some(true);
         c.last_ok = Some(now);
         c.last_attempt = Some(now);
+    }
+
+    /// The coordinator host's status from `GET /v1/server`.
+    pub fn server(&mut self, status: &ServerStatus) {
+        self.file.server = Some(ServerState::from_status(status));
     }
 
     /// A failed sync at `now`: the tunnels keep running.
@@ -451,6 +493,59 @@ mod tests {
         let f = StatusFile::parse(with_server).unwrap();
         assert_eq!(f.server.unwrap().ports_open, Some(2));
         assert!(StatusFile::parse("not json").is_err());
+    }
+
+    fn server_status(udp_open: bool) -> ServerStatus {
+        use nexus_core::proto::server::DuckDnsResult;
+        ServerStatus {
+            duckdns_name: Some("example.duckdns.org".into()),
+            public_ip: Some("203.0.113.7".parse().unwrap()),
+            duckdns: Some(DuckDnsStatus {
+                result: DuckDnsResult::Ok,
+                checked: 900,
+            }),
+            tcp: PortCheck {
+                port: 8443,
+                state: PortState::Open,
+                checked: Some(700),
+                via: None,
+            },
+            udp: if udp_open {
+                PortCheck {
+                    port: 41641,
+                    state: PortState::Open,
+                    checked: Some(950),
+                    via: Some("Laptop".into()),
+                }
+            } else {
+                PortCheck::unknown(41641)
+            },
+        }
+    }
+
+    #[test]
+    fn server_block_comes_from_the_coordinator() {
+        let mut t = Tracker::new(this(), "h:8443", &[], 0);
+        assert_eq!(t.snapshot(1).server, None);
+        t.server(&server_status(true));
+        let f = t.snapshot(1000).clone();
+        let s = f.server.clone().unwrap();
+        assert_eq!(s.duckdns_name.as_deref(), Some("example.duckdns.org"));
+        assert_eq!((s.ports_open, s.ports_total), (Some(2), Some(2)));
+        assert_eq!(s.checked, Some(700), "the oldest known check");
+        assert_eq!(s.public_ip, Some("203.0.113.7".parse().unwrap()));
+        assert_eq!(s.udp.as_ref().unwrap().via.as_deref(), Some("Laptop"));
+
+        // Round trip, and an unknown UDP counts neither as open nor in
+        // `checked`.
+        let json = f.to_json();
+        assert!(json.contains("\"ports_open\": 2"), "{json}");
+        assert_eq!(StatusFile::parse(&json).unwrap(), f);
+        t.server(&server_status(false));
+        let s = t.snapshot(1001).server.clone().unwrap();
+        assert_eq!((s.ports_open, s.ports_total), (Some(1), Some(2)));
+        assert_eq!(s.checked, Some(700));
+        assert_eq!(s.udp.unwrap().state, PortState::Unknown);
     }
 
     #[test]

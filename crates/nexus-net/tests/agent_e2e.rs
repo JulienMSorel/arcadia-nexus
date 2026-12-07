@@ -240,14 +240,28 @@ fn two_agents_find_each_other_through_the_coordinator() {
     let got = laptop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(got, request);
 
-    // A later sync changes nothing and keeps the session.
+    // A later sync changes nothing and keeps the session; as an owner
+    // device the laptop also gets the server status (nothing checked on
+    // this test coordinator, and peers on 127.0.0.1 are no evidence).
     let (out, events, _) = laptop.agent.step();
     assert!(out.to_network.is_empty());
     assert!(
         events
             .iter()
-            .all(|e| matches!(e, AgentEvent::PeersSynced(_))),
+            .all(|e| matches!(e, AgentEvent::PeersSynced(_) | AgentEvent::Server(_))),
         "{events:?}"
+    );
+    let server = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Server(s) => Some(s.clone()),
+            _ => None,
+        })
+        .expect("owner devices get the server status");
+    assert_eq!(server.duckdns_name, None);
+    assert_eq!(
+        server.udp.state,
+        nexus_core::proto::server::PortState::Unknown
     );
     assert!(connected(&laptop, pc_ip));
 

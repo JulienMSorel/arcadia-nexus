@@ -54,8 +54,11 @@ Arcadia Nexus joins your devices in one private network from any network
 | 8443 | TCP | Coordinator API and relay (TLS, `/v1/relay`) on the PC |
 
 Only the PC forwards these two ports on the router. The coordinator keeps
-a DuckDNS name pointed at the PC's public IP and checks from outside that
-both ports answer. Never commit the real name or token.
+a DuckDNS name pointed at the PC's public IP, checks TCP 8443 from
+outside with a public port-check service, and reports UDP 41641 open
+only when one of Greg's devices connected directly from outside (P1-06,
+see "Outside checks" in the `nexus-coord` section). Never commit the real
+name or token.
 
 ## 4. Invites and trust
 
@@ -80,7 +83,7 @@ private key never leaves it.
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
-### `nexus-coord` (coordinator API, P1-02, P1-08; relay, P1-05)
+### `nexus-coord` (coordinator API, P1-02, P1-08; relay, P1-05; DuckDNS and outside checks, P1-06)
 
 Library + binary (`nexus-coord.exe`, deployed as `ArcadiaNexusCoord.exe`).
 Wire types, roles and who-sees-whom come from `nexus-core` (`proto`,
@@ -92,10 +95,18 @@ SHA-256 hashes, fingerprints), `cli` (command line), `console` (the
 `i18n/*.json`, keys `coord.*`, embedded at build time; `relay_line`
 prints relay connections), `relay` (pure: who a connection may relay
 to, refusal rate limit, the hub of live connections; I/O: one task pair
-per relay connection). I/O: `store` (SQLite via rusqlite, bundled),
+per relay connection), `duckdns` (domain and token checks, token
+redaction, update URL, answer parser), `portcheck` (check URL from the
+template, answer parser), `outside` (records, schedule with backoff, the
+UDP evidence rule, the `/v1/server` answer), `settings` (pure:
+`coordinator.toml` and `duckdns.toml` parse/write and upgrade; I/O: load,
+save with locked-down permissions), `fetch` (pure: URL, HTTP/1.1 request
+and response parsing; I/O: `HttpFetch` behind the mockable `Fetch`
+trait). I/O: `store` (SQLite via rusqlite, bundled),
 `tls` (self-signed certificate via rcgen, rustls with *ring*, pinned
 client config), `server` (axum + axum-server, HTTP/1.1 only, with
-upgrades for the relay).
+upgrades for the relay), `updater` (DuckDNS and port-check loop; one
+`step` is testable with a fake `Fetch`).
 
 ```
 ArcadiaNexusCoord.exe serve [--port 8443 | --listen 0.0.0.0:8443] [--data-dir DIR] [--lang en|es]
@@ -103,6 +114,9 @@ ArcadiaNexusCoord.exe invite --role owner
 ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565 [--device 3 --ports 8080,8081]
 ArcadiaNexusCoord.exe devices
 ArcadiaNexusCoord.exe fingerprint
+ArcadiaNexusCoord.exe status [--check] [--port 8443]
+ArcadiaNexusCoord.exe duckdns set --domain example --token 00000000-0000-0000-0000-000000000000
+ArcadiaNexusCoord.exe duckdns clear | status
 ```
 
 - **Guest invites** name each owner device with `--device <id>` and the
@@ -115,8 +129,9 @@ ArcadiaNexusCoord.exe fingerprint
 
 - **Data folder**: `--data-dir`, else `%ProgramData%\Arcadia Nexus\Coordinator`,
   else `coordinator-data` next to the exe. Holds `coordinator.db`,
-  `coordinator.crt` and `coordinator.key`; never inside the repo, never
-  committed. The certificate is created on first run and its SHA-256
+  `coordinator.crt`, `coordinator.key`, `coordinator.toml` (settings,
+  below) and `duckdns.toml` (DuckDNS name and **token**, below); never
+  inside the repo, never committed (`.gitignore` lists both TOML files). The certificate is created on first run and its SHA-256
   fingerprint printed; clients pin it. Losing a lone file is an error,
   not a new certificate (that would break every pinned client).
 - **Language**: `--lang`, else `ARCADIA_NEXUS_LANG`, else the system locale.
@@ -132,6 +147,10 @@ ArcadiaNexusCoord.exe fingerprint
     on **every owner device registered at upgrade time**; owner devices
     registered later get nothing for them (least access) until Greg makes
     a new invite. The old `ports` columns are then dropped.
+  - **Version 2 -> 3** (P1-06, automatic): adds `server_status` (key,
+    JSON value, time) for the last DuckDNS result, TCP check and UDP
+    evidence. Public data only (name, public IP, results, the device
+    that connected); never the token.
 - **API** (JSON, HTTP/1.1 over TLS; errors are `{"error": "<code>"}`;
   types in `nexus_core::proto`):
 
@@ -140,8 +159,9 @@ ArcadiaNexusCoord.exe fingerprint
 | GET | `/v1/info` | none | - | `{service, version, api}` |
 | POST | `/v1/register` | invite | `{invite, public_key, name}` | `{device_id, virtual_ip, role, secret}` |
 | GET | `/v1/peers` | bearer | - | `{me: {device_id, name, public_key, virtual_ip, role, endpoint, endpoint_updated}, peers: [{...same fields..., reach}]}` |
-| PUT | `/v1/endpoint` | bearer | `{endpoint: "ip:port"}` | 204 |
+| PUT | `/v1/endpoint` | bearer | `{endpoint: "ip:port", direct_outside?: {peer, address, handshake_age_secs}}` | 204 |
 | GET | `/v1/whoami` | bearer | - | `{device_id, address}` (TCP source as seen) |
+| GET | `/v1/server` | bearer, owner | - | `{duckdns_name, public_ip, duckdns: {result, checked}, tcp: {port, state, checked}, udp: {port, state, checked, via?}}` |
 | GET | `/v1/relay` | bearer | `Connection: Upgrade`, `Upgrade: arcadia-relay/1` | `101`, then relay frames (below) |
 
   Bearer = `Authorization: Bearer <secret>` from register. `role` is
@@ -154,7 +174,8 @@ ArcadiaNexusCoord.exe fingerprint
   `endpoint` is `null` until the peer reports one. Error codes:
   `bad_json`, `invalid_invite`, `invalid_public_key`, `invalid_name`,
   `invalid_endpoint` (400), `unauthorized` (401), `invite_unknown`,
-  `invite_used` (403), `not_found` (404), `public_key_taken` (409),
+  `invite_used`, `forbidden` (403, a guest asking for `/v1/server`),
+  `not_found` (404), `public_key_taken` (409),
   `upgrade_required` (426, `/v1/relay` without the upgrade headers),
   `address_space_full` (503), `internal` (500); clients read codes they
   do not know as `unknown`.
@@ -179,6 +200,70 @@ ArcadiaNexusCoord.exe fingerprint
   A plain HTTP upgrade on the existing TLS port was chosen over a new
   port or WebSocket: no extra port to forward, no extra dependency, and
   TCP 8443 already passes every NAT and firewall the API passes.
+- **DuckDNS** (P1-06). `duckdns set --domain example --token <uuid>`
+  writes `duckdns.toml` (`defaults_version`, `domains`, `token`;
+  `--domain` also takes `a,b` or a full `example.duckdns.org`). The token
+  is a secret: it is never printed in full (`duckdns status` and `set`
+  show `********-****-****-****-********` plus its last 4 characters),
+  never logged, never part of an error, and on Windows the file is
+  locked with `icacls` to this user, Administrators and SYSTEM like
+  `device.toml` (the file is created empty, locked, then filled; on unix
+  mode 0600). `duckdns clear` deletes the file and the stored result.
+  `serve` reads it every 5 s (no restart needed) and calls
+  `https://www.duckdns.org/update?domains=<d>&token=<t>&ip=&verbose=true`
+  at start and every `duckdns_interval_mins` (5); the empty `ip` makes
+  DuckDNS use the address the call comes from. The answer
+  (`OK\n<ipv4>\n<ipv6>\nUPDATED|NOCHANGE` or `KO`) gives the public IP.
+  After a failure the wait doubles: 5, 10, 20, 40, 60 min (at most 1 h).
+- **Outbound HTTPS** (DuckDNS and the port check): blocking rustls with
+  *ring*, real certificate validation against the OS trust store
+  (`rustls-native-certs`; on Windows the system store). No webpki-roots,
+  aws-lc-rs or OpenSSL. Plain `http://` is accepted only for loopback
+  hosts (the tests' fake services). Errors name the host, never the URL
+  (it holds the token).
+- **Outside checks**. `coordinator.toml` (data folder, created by
+  `serve` with `defaults_version` 1, upgraded in place):
+  `port_check_enabled` (true), `port_check_url`
+  (`https://ifconfig.co/port/{port}`; `{port}` and `{ip}` are filled in),
+  `port_check_interval_mins` (30), `duckdns_update_url`,
+  `duckdns_interval_mins` (5), `tcp_port` (0 = the port `serve` listens
+  on), `udp_port` (41641).
+  - **TCP 8443** is checked by a public service: `serve` at start and
+    every 30 min (after failures 60, 120 ... min, at most 6 h), and
+    `ArcadiaNexusCoord.exe status --check` on demand (first it checks
+    that something answers on `127.0.0.1:<port>`). At most one check a
+    minute, whatever the trigger. Only the port (and, if the template
+    has `{ip}`, the public IP) is sent. Default service: **ifconfig.co**
+    (the open-source echoip; its page allows automated use at up to one
+    request per minute and documents `GET /port/<n>` with a JSON answer
+    `{"ip", "port", "reachable"}`). It tests the address the request
+    comes from; when that differs from the DuckDNS IP the result is
+    `unknown`, not open. Turn it off with `port_check_enabled = false`;
+    point `port_check_url` at another service whose JSON answer has
+    `reachable` or `open` (boolean) or `status` (`"open"`/`"closed"`).
+  - **UDP 41641** (WireGuard) cannot be tested by any public service: it
+    answers only to valid handshakes. It is shown **open** only on
+    evidence: the PC's agent reports in `PUT /v1/endpoint`
+    (`direct_outside`) a peer with a direct (not relayed) handshake less
+    than 180 s old from an **outside** address. The coordinator accepts
+    it only if all hold: the caller is an owner device; the caller is
+    the PC (it connects from loopback, or its reported endpoint IP is the
+    public IP); the peer is another registered device; the peer's IP is
+    public (not private, loopback, link-local, CGNAT `100.64.0.0/10`,
+    multicast, benchmarking or reserved; IPv6 unique-local and
+    link-local too; `proto::server::is_outside_ip`)
+    and is not the PC's own public IP (that would be the LAN via
+    hairpin). The evidence counts for 24 h. Otherwise UDP is
+    **unknown** ("not verified yet"), never "closed". Caveat: a direct
+    session is strong but not absolute proof of the forward (a router
+    with full-cone NAT that the PC punched open could also carry it).
+    Older agents send no `direct_outside` and keep working.
+- **Status**: `ArcadiaNexusCoord.exe status` prints the DuckDNS name and
+  last result, the public IP, TCP 8443 (open/closed/unknown and when) and
+  UDP 41641 (open with the device and when, or not verified yet) from the
+  database; `serve` prints a line for each DuckDNS update and port check.
+  `GET /v1/server` returns the same to owner devices (guests get
+  `forbidden`); types in `nexus_core::proto::server`.
 - **Tests**: `cargo test -p nexus-coord`; `tests/api.rs` runs the real
   HTTPS server on `127.0.0.1:0` with a temporary data folder and a
   fingerprint-pinning client: guest with 25565 on the PC gets only the
@@ -188,7 +273,14 @@ ArcadiaNexusCoord.exe fingerprint
   over real TLS: authorization and `426`, two owners exchanging frames
   byte for byte, keepalive answers, guest permissions, offline targets
   and a device registered after the connection, malformed frames, and
-  a replaced connection.
+  a replaced connection. `tests/server_status.rs` runs fake DuckDNS and
+  port-check services on `127.0.0.1`: `/v1/server` for an owner (200),
+  a guest (403) and a bad secret (401); the full answer after an updater
+  step over the real `HttpFetch`; UDP evidence from the PC accepted and
+  ignored (guest, LAN, CGNAT, too old, older agent); `duckdns
+  set/status/clear` and `status` as the real binary, checking the token
+  never appears in full. Unit tests cover the parsers, the schedule and
+  backoff, settings upgrade and the evidence rule.
 
 ### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
 
@@ -243,6 +335,14 @@ ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
   `... is reached directly again`, `Connected to the relay.` and
   relay losses; the status lines and `status` show `direct` or `relay`
   per peer (`status` shows the path of the last sync).
+- **Server status and UDP evidence** (P1-06). On each sync the agent
+  looks in its engine for a peer with a direct handshake under 180 s old
+  from a public address (`agent::outside_evidence`, the freshest wins)
+  and adds it to `PUT /v1/endpoint` as `direct_outside`; the coordinator
+  decides whether it counts (see "Outside checks" above; only the PC's
+  report can). After a successful sync an owner device fetches
+  `GET /v1/server` and hands it on as `AgentEvent::Server`; `run` and the
+  service write it into `status.json` (`server`). Guests never ask.
 - **Data folder** (`--data-dir`, else `%ProgramData%\Arcadia Nexus\Agent`,
   else `agent-data` next to the exe; never in the repo):
   `config.toml` (`nexus_core::config`, `defaults_version` 2 adds
@@ -287,7 +387,9 @@ both move to the relay, handshake through the real coordinator and
 carry a ping each way; the next sync records `relay` for `status`; a
 guest with ports on the PC is refused (`not allowed`) towards the
 laptop and reaches the PC; a replaced relay connection reconnects with
-backoff. Unit tests cover the frame codec (`nexus-core`), the path
+backoff. `agent_e2e` also checks that an owner device gets the server
+status after a sync, `relay_e2e` that a guest does not, and a unit test
+picks the outside evidence from an engine status. Unit tests cover the frame codec (`nexus-core`), the path
 state machine and the engine on the relay (switch, probe back, failed
 probe, relayed packets only from the peer's own device).
 `cargo test -p nexus-app` covers the command
@@ -317,9 +419,13 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
 - **`status.json`** (data folder, format 1): written by the agent after
   every sync and every engine status (`run` and the service). Public data
   only: this device (id, name, virtual IP, role), the coordinator
-  (address, reachable, last success and attempt), the server block for
-  P1-06 (`duckdns_name`, `ports_open`, `ports_total`, `checked`; `null`
-  until then, and the window hides it) and per peer: id, name, virtual
+  (address, reachable, last success and attempt), the server block
+  (owner devices only, from `/v1/server`, P1-06: `duckdns_name`,
+  `public_ip`, `duckdns` {`result`, `checked`}, `tcp` and `udp`
+  {`port`, `state` open/closed/unknown, `checked`, `via`}, plus the
+  summary `ports_open`, `ports_total` (2) and `checked` (the oldest known
+  check); `null` on guests and before the first answer, and the window
+  hides it; files without `tcp`/`udp` still read) and per peer: id, name, virtual
   IP, role (owner, or guest with ports, from an extra `/v1/peers` read
   when roles are missing or older than 10 min), endpoint, `path`
   (`direct`/`relay` from the engine while the last handshake is under
@@ -332,7 +438,11 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   title bar, drag to move, double click to maximize, resize at the
   edges): left navigation (Devices, Minecraft, Files, Remote screen,
   Invites, Settings) with the status band at its bottom (service and
-  coordinator state; DuckDNS name and ports once P1-06 fills them);
+  coordinator state; on owner devices "Server active", the DuckDNS name
+  and public IP, a DuckDNS problem if any, and "2 ports open, checked 5
+  min ago", or one line per port when not all are known open: "TCP 8443
+  open/closed, checked ...", "UDP 41641 ..."; unknown parts are hidden,
+  and a closed TCP port turns the dot to a warning);
   Devices lists "Your devices" (this device first) and "Guests" (or
   "Shared with you" on a guest's device) with virtual IP, path and
   latency or last seen; the detail panel shows connection (path,
@@ -382,8 +492,9 @@ mockups' line icons, rasterized for the window and tray icons),
 for the list, detail panel, status band and tray), `gui` (`mod`: app
 state; `screens`; `paint`), `tray`, `service`, `platform` (single
 instance, console). Tests: theme contrast for every pair, mockup
-colours, fonts on the `wght` axis, status file round trip and tracker,
-view models on the mockup network (owner and guest), config upgrade
+colours, fonts on the `wght` axis, status file round trip and tracker
+(including the server block), view models on the mockup network (owner
+and guest) and the band with the server status, config upgrade
 2 -> 3, CLI (`window`, `service ...`), service error texts. Not covered
 by tests: the window itself, the tray and the service under Windows
 (section 6.4).
@@ -691,6 +802,81 @@ Untested by Claude (needs administrator rights and Greg's desktop):
    keeps working (the service runs).
 5. `service stop`: within 2 minutes the window says the service is
    stopped. `service uninstall` removes it.
+
+### 6.5 DuckDNS name and outside port check (P1-06)
+
+Untested by Claude against the real DuckDNS and ifconfig.co (the tests
+use fake services on localhost). Do 6.2 first (PC and laptop joined,
+TCP 8443 and UDP 41641 forwarded, firewall rules). Placeholders: the
+DuckDNS subdomain is written `example` (`example.duckdns.org`) and the
+token `00000000-0000-0000-0000-000000000000`; use your own, but never
+paste them into the repo, an issue, a PR or a chat log.
+
+1. **Build and deploy** on the PC:
+   `D:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref claude/P1-06-duckdns-port-check`.
+   Copy the new `ArcadiaNexus.exe` to the laptop as well (the agents
+   report the UDP evidence and fetch the status; older agents keep
+   working but report nothing).
+2. **DuckDNS name and token**: on <https://www.duckdns.org> (signed in)
+   copy your subdomain and the account token. PC, terminal **as
+   administrator**, in `D:\Development\Arcadia Nexus`:
+   ```
+   .\ArcadiaNexusCoord.exe duckdns set --domain example --token 00000000-0000-0000-0000-000000000000
+   ```
+   Expect `DuckDNS saved: example.duckdns.org, token
+   ********-****-****-****-********0000.` (only the last 4 characters of
+   the token), the file path and "only this user, Administrators and
+   SYSTEM can read it". Check: `.\ArcadiaNexusCoord.exe duckdns status`
+   shows the same, never the full token. Tip: type the command in the
+   terminal rather than a script file, and clear the terminal history
+   afterwards if others use this PC (`Clear-History`; PSReadLine keeps
+   `%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt`).
+3. **Start the coordinator**, terminal 1 (administrator):
+   `.\ArcadiaNexusCoord.exe serve` (if it was already running it picks up
+   the file within 5 s). Within a few seconds expect `Settings:
+   ...\coordinator.toml`, `DuckDNS: example.duckdns.org points at <your
+   public IP>.` and `Outside check: TCP 8443 answers from the internet.`
+4. **Status on the console**, terminal 2 (administrator):
+   `.\ArcadiaNexusCoord.exe status`. Expect:
+   ```
+   DuckDNS name:  example.duckdns.org (updated ... ago)
+   Public IP:     <your public IP>
+   TCP 8443:     open from the internet (API and relay), checked ... ago
+   UDP 41641:    not verified yet: it shows open once one of your devices connects directly from outside ...
+   ```
+   `.\ArcadiaNexusCoord.exe status --check` runs the TCP check again now
+   (at most once a minute).
+5. **The window on the PC**: the PC's agent must run this build (`run`
+   in an administrator terminal, or the service from 6.4 after
+   `service stop`, copying the new exe, `service start`). Open
+   `ArcadiaNexus.exe`: within 15 s the band says "Server active",
+   `example.duckdns.org · <public IP>` and `TCP 8443 open, checked ...
+   ago` (UDP is hidden while unknown).
+6. **UDP 41641 from outside**: put the laptop on the phone hotspot only
+   (home Wi-Fi off) and run its agent (`run` as administrator, or its
+   service). Wait for `Tunnel to 100.64.0.1 is up.` with the path
+   `direct` (not `relay`), then up to 15 s for the PC's next sync.
+   `.\ArcadiaNexusCoord.exe status` on the PC now shows `UDP 41641:
+   open: Laptop connected directly from outside ... ago`, and the band
+   on the PC (and on the laptop's window) shows `2 ports open, checked
+   ... ago`. The evidence counts for 24 h.
+7. **Clean up (optional)**: `.\ArcadiaNexusCoord.exe duckdns clear`
+   removes the file and the stored result; the name keeps the last IP at
+   DuckDNS. To turn the TCP check off, set `port_check_enabled = false`
+   in `%ProgramData%\Arcadia Nexus\Coordinator\coordinator.toml`
+   (picked up within 5 s).
+
+If it does not work:
+
+| Symptom | Check |
+|---------|-------|
+| `DuckDNS refused to update ... (KO)` | wrong subdomain or token: run `duckdns set` again with the values from duckdns.org |
+| `DuckDNS could not update ...: ...` | no internet or DNS on the PC, or a proxy; it retries after 5, 10, 20, 40, 60 min |
+| `TCP 8443 does not answer from the internet` | router forward to the PC's current LAN IP, the PC's TCP 8443 firewall rule, `serve` running; some ISPs put the line behind carrier NAT (then no forward can work) |
+| TCP 8443 `unknown: the check service tested another address` | the PC's outgoing traffic leaves through another IP than the DuckDNS one (VPN, second line): turn the VPN off or check by hand |
+| `The port-check service did not answer as expected` | ifconfig.co down or rate limiting; it retries (30 min, doubling up to 6 h) |
+| UDP stays `not verified yet` | the laptop's path is `relay` (UDP forward or the PC's UDP firewall rule); the laptop is on the home Wi-Fi (a LAN or hairpin address is no evidence); the PC agent is an older build or not running |
+| Band shows no server lines | the device is a guest (only owner devices see it), or its agent is an older build; wait 15 s for a sync |
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 

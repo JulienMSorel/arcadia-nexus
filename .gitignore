@@ -14,3 +14,6 @@ coordinator-data/
 *.db-wal
 *.db-shm
 *.crt
+# Coordinator settings and the DuckDNS token (P1-06): never commit
+duckdns.toml
+coordinator.toml
