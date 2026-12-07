@@ -77,7 +77,7 @@ private key never leaves it.
 | `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
-| `nexus-ports` | lib | per-guest port sharing, Minecraft server status |
+| `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
 | `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4) |
 
@@ -498,6 +498,63 @@ and guest) and the band with the server status, config upgrade
 2 -> 3, CLI (`window`, `service ...`), service error texts. Not covered
 by tests: the window itself, the tray and the service under Windows
 (section 6.4).
+
+### `nexus-ports` Minecraft server status (P2-03)
+
+Library, no I/O except `client`. Asks a Minecraft Java Edition server
+for its status with the modern "Server List Ping": handshake (protocol
+-1, next state 1), status request, JSON status response, then ping/pong
+to time the round trip. No legacy (pre-1.7) ping, no SRV lookup.
+
+```rust
+let address = nexus_ports::ServerAddress::parse("100.64.0.1:25565")?; // port defaults to 25565
+match nexus_ports::ping(&address, &nexus_ports::PingOptions::default()) {
+    Ok(reply) => { /* reply.status: ServerStatus, reply.latency_ms */ }
+    Err(e) => { /* e.reason(): Unresolved | Refused | Timeout | Network | Malformed */ }
+}
+```
+
+- `ping` blocks: call it from a background thread. `PingOptions`:
+  `connect_timeout` 3 s per resolved address, `timeout` 3 s for the
+  whole exchange after connecting (one deadline, so a server that
+  trickles bytes cannot hold it longer), `max_response_bytes` 256 KiB
+  (checked against the packet length before reading the body). Host
+  name resolution is the system's and is not bounded by these.
+- `ServerStatus`: `version` (`name` as sent, for example "1.21.1",
+  and `protocol`), `players` (`online`, `max`, `sample` names; `None`
+  if the server leaves it out), `motd` (plain text: a string or chat
+  component with `text`/`extra`/arrays flattened, `§x` codes removed,
+  lines trimmed, may contain `\n`), `mod_loader` (`NeoForge`, `Forge`
+  or `Unknown` for `isModded: true`; only from explicit markers:
+  `forgeData`, `modinfo.type == "FML"`, a version name with
+  "NeoForge"/"Forge", `isModded`), `has_favicon` (not decoded).
+  `PingReply::latency_ms` is the pong round trip, or the status round
+  trip if the server does not answer the ping.
+- `PingError`: `Resolve`, `Refused`, `Timeout`, `Network` (reset,
+  closed early, unreachable), `Malformed(DecodeError)`, `TooLarge`.
+  Texts are for developers; the app maps `reason()` to its own en/es
+  texts (P2-06).
+
+Modules: `codec` (VarInt, strings, packet framing and reading, the
+handshake/status/ping packets), `status` (JSON to `ServerStatus`),
+`address` (`host`, `host:port`, `[ipv6]:port`), `client` (`ping`).
+Tests: VarInt table, 5-byte limit, negative values and overflow,
+packets byte for byte, size limit before reading, JSON answers
+(vanilla, string description, component with `extra`, NeoForge,
+odd and missing fields, malformed), and `tests/fake_server.rs`
+against fake servers on 127.0.0.1: full exchange, no pong, refused,
+silent and trickling servers (timeout), malformed and oversized
+answers, early close. Not covered: real servers (no internet in
+tests), name resolution, connect timeouts to unreachable hosts.
+
+Try it against a server:
+
+```
+cargo run -p nexus-ports --example mcstatus -- 127.0.0.1:25565
+```
+
+It prints online/offline, latency, version and loader, players and
+sample, MOTD and whether there is a favicon.
 
 ## 6. Build and test
 
