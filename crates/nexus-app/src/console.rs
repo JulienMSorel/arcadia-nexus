@@ -35,6 +35,8 @@ pub fn coord_error(t: &Texts, e: &CoordError) -> String {
         CoordError::BadResponse(d) => t.tf("agent.coord.bad_response", &[("detail", d)]),
         CoordError::Refused { code, .. } => match code {
             ErrorCode::InviteUsed => t.t("agent.coord.invite_used"),
+            ErrorCode::InviteExpired => t.t("agent.coord.invite_expired"),
+            ErrorCode::InviteRevoked => t.t("agent.coord.invite_revoked"),
             ErrorCode::InviteUnknown => t.t("agent.coord.invite_unknown"),
             ErrorCode::InvalidInvite => t.t("agent.coord.invalid_invite"),
             ErrorCode::InvalidName => t.t("agent.coord.invalid_name"),
@@ -392,6 +394,14 @@ mod tests {
             code: ErrorCode::InviteUsed,
         };
         assert!(coord_error(&en(), &used).contains("already used"));
+        for (code, en_word, es_word) in [
+            (ErrorCode::InviteExpired, "expired", "venció"),
+            (ErrorCode::InviteRevoked, "cancelled", "canceló"),
+        ] {
+            let refused = CoordError::Refused { status: 403, code };
+            assert!(coord_error(&en(), &refused).contains(en_word));
+            assert!(coord_error(&es(), &refused).contains(es_word));
+        }
         let other = CoordError::Refused {
             status: 500,
             code: ErrorCode::Internal,
