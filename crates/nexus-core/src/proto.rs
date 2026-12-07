@@ -10,6 +10,7 @@
 //! | PUT    | `/v1/endpoint` | bearer | [`EndpointRequest`]   | 204, no body           |
 //! | GET    | `/v1/whoami`   | bearer | -                     | [`WhoAmIResponse`]     |
 //! | GET    | `/v1/relay`    | bearer | - (HTTP/1.1 Upgrade)  | 101, then [`relay`] frames |
+//! | GET    | `/v1/server`   | bearer, owner only | -     | [`server::ServerStatus`] |
 //!
 //! Bearer = `Authorization: Bearer <secret>`, the secret from register.
 //! Every error answer is an [`ErrorResponse`]: `{"error": "<code>"}`.
@@ -42,6 +43,7 @@ pub mod path {
     pub const ENDPOINT: &str = "/v1/endpoint";
     pub const WHOAMI: &str = "/v1/whoami";
     pub const RELAY: &str = "/v1/relay";
+    pub const SERVER: &str = "/v1/server";
 }
 
 /// `POST /v1/register`: a new device redeems a one-time invite.
@@ -243,13 +245,27 @@ pub struct EndpointRequest {
     /// `ip:port`. Text on the wire so the coordinator can answer
     /// `invalid_endpoint` (not `bad_json`).
     pub endpoint: String,
+    /// A peer outside this device's networks that has a direct WireGuard
+    /// session with it right now ([`server::pick_evidence`]): evidence
+    /// that this device's UDP port answers from the internet. Left out
+    /// when there is none; older agents never send it and older
+    /// coordinators ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_outside: Option<server::DirectEvidence>,
 }
 
 impl EndpointRequest {
     pub fn new(endpoint: SocketAddr) -> Self {
         Self {
             endpoint: endpoint.to_string(),
+            direct_outside: None,
         }
+    }
+
+    /// The request with the evidence of a direct session from outside.
+    pub fn with_evidence(mut self, evidence: Option<server::DirectEvidence>) -> Self {
+        self.direct_outside = evidence;
+        self
     }
 }
 
@@ -290,6 +306,9 @@ pub enum ErrorCode {
     /// `/v1/relay` without `Connection: Upgrade` and
     /// `Upgrade: arcadia-relay/1` ([`relay::UPGRADE`]).
     UpgradeRequired,
+    /// The caller may not use this call (a guest asking for an
+    /// owner-only answer such as `/v1/server`).
+    Forbidden,
     Internal,
     /// A code this build does not know (sent by a newer coordinator).
     #[serde(other)]
@@ -306,7 +325,7 @@ impl ErrorCode {
             | ErrorCode::InvalidName
             | ErrorCode::InvalidEndpoint => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::InviteUnknown | ErrorCode::InviteUsed => 403,
+            ErrorCode::InviteUnknown | ErrorCode::InviteUsed | ErrorCode::Forbidden => 403,
             ErrorCode::NotFound => 404,
             ErrorCode::PublicKeyTaken => 409,
             ErrorCode::UpgradeRequired => 426,
@@ -330,6 +349,7 @@ impl ErrorCode {
             ErrorCode::PublicKeyTaken => "public_key_taken",
             ErrorCode::AddressSpaceFull => "address_space_full",
             ErrorCode::UpgradeRequired => "upgrade_required",
+            ErrorCode::Forbidden => "forbidden",
             ErrorCode::Internal => "internal",
             ErrorCode::Unknown => "unknown",
         }
@@ -346,6 +366,379 @@ impl fmt::Display for ErrorCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorResponse {
     pub error: ErrorCode,
+}
+
+/// The coordinator host as the internet sees it: its DuckDNS name, its
+/// public IP and whether its two forwarded ports answer from outside
+/// (`GET /v1/server`, owner devices only; guests get `forbidden`). No I/O
+/// here: the wire types and the rules both the coordinator and the agent
+/// apply.
+///
+/// **TCP** (8443: API and relay) is checked from outside by a public
+/// port-check service, which can open a TCP connection to it.
+///
+/// **UDP** (41641: WireGuard) cannot be checked that way: WireGuard
+/// answers nobody whose key it does not know, so an open port looks just
+/// like a closed one to any outside service. It counts as **open** only
+/// with evidence from the owner's own devices: a device whose address is
+/// outside the PC's networks ([`is_outside_ip`]: not a private, carrier
+/// NAT `100.64.0.0/10`, loopback or link-local address) has a **direct**
+/// WireGuard session with the PC (last handshake within
+/// [`RECENT_HANDSHAKE_SECS`]); the PC's agent reports it with its endpoint
+/// ([`pick_evidence`], [`super::EndpointRequest::direct_outside`]).
+/// Without such evidence UDP is [`PortState::Unknown`], never
+/// [`PortState::Closed`].
+pub mod server {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::device::DeviceId;
+
+    /// A handshake at most this old means a live WireGuard session
+    /// (WireGuard drops a session 180 s after its last handshake).
+    pub const RECENT_HANDSHAKE_SECS: u64 = 180;
+
+    /// Whether a port answers from the internet.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum PortState {
+        Open,
+        /// Checked from outside and nothing answered (TCP only).
+        Closed,
+        /// Not checked yet, or no evidence either way.
+        #[serde(other)]
+        Unknown,
+    }
+
+    /// What DuckDNS said to the last update.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum DuckDnsResult {
+        /// `OK`: the name points at the public IP.
+        Ok,
+        /// `KO`: DuckDNS refused the update (wrong token or domain).
+        Ko,
+        /// DuckDNS could not be reached or answered something unexpected.
+        Error,
+        /// A result this build does not know (newer coordinator).
+        #[serde(other)]
+        Unknown,
+    }
+
+    /// The last DuckDNS update.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DuckDnsStatus {
+        pub result: DuckDnsResult,
+        /// When (Unix seconds).
+        pub checked: i64,
+    }
+
+    /// One forwarded port as seen from outside.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PortCheck {
+        pub port: u16,
+        pub state: PortState,
+        /// When it was last checked or last seen open (Unix seconds);
+        /// `None` when never.
+        #[serde(default)]
+        pub checked: Option<i64>,
+        /// UDP: the name of the outside device whose direct session is
+        /// the evidence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub via: Option<String>,
+    }
+
+    impl PortCheck {
+        /// A port nobody checked yet.
+        pub fn unknown(port: u16) -> Self {
+            Self {
+                port,
+                state: PortState::Unknown,
+                checked: None,
+                via: None,
+            }
+        }
+    }
+
+    /// Answer to `GET /v1/server`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ServerStatus {
+        /// Full DuckDNS name (`example.duckdns.org`), `None` when DuckDNS
+        /// is not set up.
+        #[serde(default)]
+        pub duckdns_name: Option<String>,
+        /// The coordinator host's public IP (from DuckDNS, else from the
+        /// port check), `None` when not known yet.
+        #[serde(default)]
+        pub public_ip: Option<IpAddr>,
+        /// The last DuckDNS update, `None` when DuckDNS is not set up or
+        /// has not run yet.
+        #[serde(default)]
+        pub duckdns: Option<DuckDnsStatus>,
+        /// TCP: API and relay (8443).
+        pub tcp: PortCheck,
+        /// UDP: WireGuard (41641).
+        pub udp: PortCheck,
+    }
+
+    impl ServerStatus {
+        /// Both ports, TCP first.
+        pub fn ports(&self) -> [&PortCheck; 2] {
+            [&self.tcp, &self.udp]
+        }
+
+        /// How many ports are known to be open.
+        pub fn ports_open(&self) -> u32 {
+            self.ports()
+                .iter()
+                .filter(|p| p.state == PortState::Open)
+                .count() as u32
+        }
+    }
+
+    /// Evidence that this device's UDP port answers from the internet: a
+    /// peer at an outside address with a live direct session.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct DirectEvidence {
+        /// The peer.
+        pub peer: DeviceId,
+        /// The peer's address as WireGuard last heard it.
+        pub address: SocketAddr,
+        /// Seconds since the last handshake with it.
+        pub handshake_age_secs: u64,
+    }
+
+    /// True for an address on the internet, outside the PC's own networks:
+    /// not private (`10/8`, `172.16/12`, `192.168/16`), not carrier NAT
+    /// (`100.64.0.0/10`, also the Nexus virtual network), not loopback,
+    /// link-local, unspecified, broadcast, multicast, `0/8`, benchmarking
+    /// (`198.18/15`) or reserved (`240/4`); for IPv6 not loopback,
+    /// unspecified, multicast, unique local (`fc00::/7`) or link-local
+    /// (`fe80::/10`), and IPv4-mapped addresses follow the IPv4 rule.
+    /// The documentation ranges count as outside (tests use them).
+    pub fn is_outside_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => is_outside_v4(v4),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => is_outside_v4(v4),
+                None => is_outside_v6(v6),
+            },
+        }
+    }
+
+    fn is_outside_v4(ip: Ipv4Addr) -> bool {
+        let [a, b, ..] = ip.octets();
+        let carrier_nat = a == 100 && (64..128).contains(&b);
+        let benchmarking = a == 198 && (b == 18 || b == 19);
+        !(ip.is_private()
+            || ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || carrier_nat
+            || benchmarking
+            || a == 0
+            || a >= 240)
+    }
+
+    fn is_outside_v6(ip: Ipv6Addr) -> bool {
+        let first = ip.segments()[0];
+        let unique_local = first & 0xfe00 == 0xfc00;
+        let link_local = first & 0xffc0 == 0xfe80;
+        !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || unique_local || link_local)
+    }
+
+    /// One peer of the running tunnel, as [`pick_evidence`] needs it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Candidate {
+        pub peer: DeviceId,
+        /// Where WireGuard last heard the peer.
+        pub endpoint: Option<SocketAddr>,
+        /// True when the peer is reached directly (UDP), not through the
+        /// relay.
+        pub direct: bool,
+        /// Seconds since the last handshake, `None` when never.
+        pub handshake_age_secs: Option<u64>,
+    }
+
+    /// The evidence to report, if any: the peer with the freshest direct
+    /// session (handshake within [`RECENT_HANDSHAKE_SECS`]) whose address
+    /// [`is_outside_ip`]. Relayed peers and peers on the LAN, behind the
+    /// same carrier NAT or on the virtual network never count.
+    pub fn pick_evidence(
+        candidates: impl IntoIterator<Item = Candidate>,
+    ) -> Option<DirectEvidence> {
+        candidates
+            .into_iter()
+            .filter(|c| c.direct)
+            .filter_map(|c| {
+                let address = c.endpoint.filter(|e| is_outside_ip(e.ip()))?;
+                let age = c
+                    .handshake_age_secs
+                    .filter(|a| *a <= RECENT_HANDSHAKE_SECS)?;
+                Some(DirectEvidence {
+                    peer: c.peer,
+                    address,
+                    handshake_age_secs: age,
+                })
+            })
+            .min_by_key(|e| (e.handshake_age_secs, e.peer))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        fn ip(text: &str) -> IpAddr {
+            text.parse().unwrap()
+        }
+
+        #[test]
+        fn outside_means_public_not_lan_not_carrier_nat() {
+            for public in [
+                "203.0.113.7",
+                "198.51.100.9",
+                "8.8.8.8",
+                "100.63.255.255",
+                "100.128.0.1",
+                "172.32.0.1",
+                "2001:db8::1",
+                "2606:4700::1111",
+                "::ffff:203.0.113.7",
+            ] {
+                assert!(is_outside_ip(ip(public)), "{public} is outside");
+            }
+            for inside in [
+                "192.168.1.20",
+                "10.0.0.5",
+                "172.16.0.1",
+                "172.31.255.254",
+                "100.64.0.1",
+                "100.127.255.254",
+                "127.0.0.1",
+                "169.254.10.10",
+                "0.0.0.0",
+                "0.1.2.3",
+                "255.255.255.255",
+                "224.0.0.1",
+                "198.18.0.1",
+                "240.0.0.1",
+                "::1",
+                "::",
+                "fd00::1",
+                "fe80::1",
+                "ff02::1",
+                "::ffff:192.168.1.20",
+                "::ffff:100.64.0.2",
+            ] {
+                assert!(!is_outside_ip(ip(inside)), "{inside} is not outside");
+            }
+        }
+
+        fn cand(peer: u64, endpoint: &str, direct: bool, age: Option<u64>) -> Candidate {
+            Candidate {
+                peer: DeviceId(peer),
+                endpoint: Some(endpoint.parse().unwrap()),
+                direct,
+                handshake_age_secs: age,
+            }
+        }
+
+        #[test]
+        fn evidence_needs_a_live_direct_session_from_outside() {
+            // The laptop on a phone hotspot, directly: evidence.
+            let laptop = cand(2, "198.51.100.9:50000", true, Some(20));
+            assert_eq!(
+                pick_evidence([laptop]),
+                Some(DirectEvidence {
+                    peer: DeviceId(2),
+                    address: "198.51.100.9:50000".parse().unwrap(),
+                    handshake_age_secs: 20
+                })
+            );
+            // Through the relay, on the LAN, behind carrier NAT, too old,
+            // never, or no endpoint: no evidence.
+            let none = [
+                cand(2, "198.51.100.9:50000", false, Some(20)),
+                cand(3, "192.168.1.30:41641", true, Some(5)),
+                cand(4, "100.70.1.2:41641", true, Some(5)),
+                cand(5, "203.0.113.8:41641", true, Some(RECENT_HANDSHAKE_SECS + 1)),
+                cand(6, "203.0.113.8:41641", true, None),
+                Candidate {
+                    peer: DeviceId(7),
+                    endpoint: None,
+                    direct: true,
+                    handshake_age_secs: Some(1),
+                },
+            ];
+            assert_eq!(pick_evidence(none), None);
+            // The freshest one wins.
+            let both = [
+                cand(2, "198.51.100.9:50000", true, Some(90)),
+                cand(3, "203.0.113.8:41641", true, Some(RECENT_HANDSHAKE_SECS)),
+                cand(4, "203.0.113.9:41641", true, Some(10)),
+            ];
+            assert_eq!(pick_evidence(both).unwrap().peer, DeviceId(4));
+        }
+
+        #[test]
+        fn status_shape() {
+            let status = ServerStatus {
+                duckdns_name: Some("example.duckdns.org".into()),
+                public_ip: Some(ip("203.0.113.7")),
+                duckdns: Some(DuckDnsStatus {
+                    result: DuckDnsResult::Ok,
+                    checked: 1_700_000_000,
+                }),
+                tcp: PortCheck {
+                    port: 8443,
+                    state: PortState::Open,
+                    checked: Some(1_700_000_100),
+                    via: None,
+                },
+                udp: PortCheck {
+                    via: Some("Laptop".into()),
+                    ..PortCheck {
+                        port: 41641,
+                        state: PortState::Open,
+                        checked: Some(1_700_000_200),
+                        via: None,
+                    }
+                },
+            };
+            let value = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                value,
+                json!({
+                    "duckdns_name": "example.duckdns.org",
+                    "public_ip": "203.0.113.7",
+                    "duckdns": {"result": "ok", "checked": 1_700_000_000},
+                    "tcp": {"port": 8443, "state": "open", "checked": 1_700_000_100},
+                    "udp": {"port": 41641, "state": "open", "checked": 1_700_000_200, "via": "Laptop"}
+                })
+            );
+            assert_eq!(
+                serde_json::from_value::<ServerStatus>(value).unwrap(),
+                status
+            );
+            assert_eq!(status.ports_open(), 2);
+
+            // Nothing known yet; newer values read as unknown.
+            let bare: ServerStatus = serde_json::from_value(json!({
+                "tcp": {"port": 8443, "state": "filtered"},
+                "udp": {"port": 41641, "state": "unknown", "checked": null},
+                "duckdns": {"result": "throttled", "checked": 5}
+            }))
+            .unwrap();
+            assert_eq!(bare.duckdns_name, None);
+            assert_eq!(bare.tcp, PortCheck::unknown(8443));
+            assert_eq!(bare.duckdns.unwrap().result, DuckDnsResult::Unknown);
+            assert_eq!(bare.ports_open(), 0);
+        }
+    }
 }
 
 /// The relay: WireGuard datagrams forwarded by the coordinator between two
@@ -1025,6 +1418,28 @@ mod tests {
     fn small_shapes() {
         let ep = EndpointRequest::new("203.0.113.7:41641".parse().unwrap());
         assert_eq!(to_json(&ep), json!({"endpoint": "203.0.113.7:41641"}));
+        // With evidence of a direct session from outside; older agents
+        // send no such field and still parse.
+        let evidence = server::DirectEvidence {
+            peer: DeviceId(2),
+            address: "198.51.100.9:50000".parse().unwrap(),
+            handshake_age_secs: 12,
+        };
+        let with = ep.clone().with_evidence(Some(evidence));
+        assert_eq!(
+            to_json(&with),
+            json!({"endpoint": "203.0.113.7:41641", "direct_outside":
+                {"peer": 2, "address": "198.51.100.9:50000", "handshake_age_secs": 12}})
+        );
+        assert_eq!(
+            serde_json::from_value::<EndpointRequest>(to_json(&with)).unwrap(),
+            with
+        );
+        assert_eq!(
+            serde_json::from_value::<EndpointRequest>(json!({"endpoint": "203.0.113.7:41641"}))
+                .unwrap(),
+            ep
+        );
         let who = WhoAmIResponse {
             device_id: DeviceId(2),
             address: "198.51.100.9:50000".parse().unwrap(),
@@ -1059,6 +1474,7 @@ mod tests {
             ErrorCode::PublicKeyTaken,
             ErrorCode::AddressSpaceFull,
             ErrorCode::UpgradeRequired,
+            ErrorCode::Forbidden,
             ErrorCode::Internal,
         ];
         for code in all {
@@ -1072,6 +1488,7 @@ mod tests {
         assert_eq!(ErrorCode::PublicKeyTaken.status(), 409);
         assert_eq!(ErrorCode::AddressSpaceFull.status(), 503);
         assert_eq!(ErrorCode::UpgradeRequired.status(), 426);
+        assert_eq!(ErrorCode::Forbidden.status(), 403);
         let newer: ErrorResponse =
             serde_json::from_value(json!({"error": "rate_limited"})).unwrap();
         assert_eq!(newer.error, ErrorCode::Unknown);
