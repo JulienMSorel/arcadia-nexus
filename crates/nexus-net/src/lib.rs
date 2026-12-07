@@ -4,8 +4,9 @@
 //! through the coordinator's relay (P1-05). See docs/ONBOARDING.md.
 //!
 //! Pure modules (tested everywhere): [`test_config`], [`routing`],
-//! [`engine`], [`path`], [`peer_sync`], [`adapter`], [`notice`], and the
-//! decisions in [`agent`], [`coord_client`] and [`relay_client`]. I/O:
+//! [`engine`], [`filter`] (guest port filter, P2-01), [`path`],
+//! [`peer_sync`], [`adapter`], [`notice`], and the decisions in
+//! [`agent`], [`coord_client`] and [`relay_client`]. I/O:
 //! [`coord_client::CoordClient`] (HTTPS to the coordinator),
 //! [`relay_client::RelayClient`] (the relay connection),
 //! [`agent::Agent`] (the sync loop), [`transport::Transport`] (UDP socket
@@ -16,6 +17,7 @@ pub mod adapter;
 pub mod agent;
 pub mod coord_client;
 pub mod engine;
+pub mod filter;
 pub mod notice;
 pub mod path;
 pub mod peer_sync;

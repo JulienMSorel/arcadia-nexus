@@ -13,6 +13,11 @@
 //! ([`Output::to_relay`]). Datagrams that come back through the relay go
 //! to [`Engine::handle_relayed`]. Answers always go back the way the
 //! packet came.
+//!
+//! Every packet from the adapter and every decrypted packet (direct or
+//! relayed) also passes the guest port filter ([`crate::filter`],
+//! [`Engine::set_policy`]); its drops are counted per peer
+//! ([`Engine::filter_drops`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,6 +31,7 @@ use boringtun::x25519;
 use nexus_core::device::DeviceId;
 use nexus_core::identity::{PrivateKey, PublicKey};
 
+use crate::filter::{Filter, Policy};
 use crate::path::{PathAction, PathKind, PathState, PathTiming};
 use crate::peer_sync::PeerChange;
 use crate::routing::{DatagramRoute, OutboundRoute, PeerTable};
@@ -272,6 +278,20 @@ pub struct DropCounts {
     pub not_allowed: u64,
     /// For a peer whose endpoint is not known yet.
     pub no_endpoint: u64,
+    /// Stopped by the guest port filter (both directions, all peers;
+    /// per peer in [`Engine::filter_drops`]).
+    pub filtered: u64,
+}
+
+/// Packets the guest port filter ([`crate::filter`]) dropped for one peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterDrops {
+    pub public_key: PublicKey,
+    pub address: Ipv4Addr,
+    /// Decrypted from the peer, not written to the adapter.
+    pub inbound: u64,
+    /// From the adapter, not sent to the peer.
+    pub outbound: u64,
 }
 
 struct Peer {
@@ -288,6 +308,8 @@ struct Peer {
     tunn: Tunn,
     connected: bool,
     expired: bool,
+    /// Packets the guest port filter dropped: (inbound, outbound).
+    filtered: (u64, u64),
 }
 
 impl Peer {
@@ -317,6 +339,8 @@ pub struct Engine {
     buf: Vec<u8>,
     drops: DropCounts,
     timing: PathTiming,
+    /// The guest port filter; open (no filter) until a policy is set.
+    filter: Filter,
 }
 
 impl Engine {
@@ -343,12 +367,39 @@ impl Engine {
             buf: vec![0u8; BUF_LEN],
             drops: DropCounts::default(),
             timing: PathTiming::default(),
+            filter: Filter::new(address, Policy::open()),
         }
     }
 
     /// Changes the path timing (tests use short times).
     pub fn set_path_timing(&mut self, timing: PathTiming) {
         self.timing = timing;
+    }
+
+    /// New guest port filter rules ([`crate::filter`]); they apply from
+    /// the next packet. A new engine has [`Policy::open`] (static test
+    /// config: every peer counts as an owner).
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.filter.set_policy(policy);
+    }
+
+    /// The guest port filter rules in force.
+    pub fn policy(&self) -> &Policy {
+        self.filter.policy()
+    }
+
+    /// Packets the guest port filter dropped, per peer, in the order the
+    /// peers were added.
+    pub fn filter_drops(&self) -> Vec<FilterDrops> {
+        self.peers
+            .values()
+            .map(|p| FilterDrops {
+                public_key: p.public_key,
+                address: p.address,
+                inbound: p.filtered.0,
+                outbound: p.filtered.1,
+            })
+            .collect()
     }
 
     /// This device's virtual IP.
@@ -389,7 +440,9 @@ impl Engine {
     pub fn remove_peer(&mut self, key: &PublicKey) -> bool {
         match self.index_of(key) {
             Some(i) => {
-                self.peers.remove(&i);
+                if let Some(peer) = self.peers.remove(&i) {
+                    self.filter.forget_peer(peer.address);
+                }
                 self.table.remove(i);
                 true
             }
@@ -462,6 +515,11 @@ impl Engine {
             }
         };
         let peer = self.peers.get_mut(&i).expect("routed peer exists");
+        if !self.filter.outbound(peer.address, packet, Instant::now()) {
+            peer.filtered.1 += 1;
+            self.drops.filtered += 1;
+            return out;
+        }
         let step = step_of(peer.tunn.encapsulate(packet, &mut self.buf));
         self.apply(i, None, step, &mut out);
         self.note_connection(i, &mut out);
@@ -642,6 +700,7 @@ impl Engine {
         if let Some(old) = self.table.peer_by_address(spec.address) {
             self.peers.remove(&old);
             self.table.remove(old);
+            self.filter.forget_peer(spec.address);
         }
         let i = self.take_index();
         let tunn = Tunn::new(
@@ -673,6 +732,7 @@ impl Engine {
                 tunn,
                 connected: false,
                 expired: false,
+                filtered: (0, 0),
             },
         );
         i
@@ -727,10 +787,16 @@ impl Engine {
                 None => self.drops.no_endpoint += 1,
             },
             Step::Deliver(bytes, _) => {
-                if self.table.inbound_allowed(i, &bytes) {
+                let address = peer.address;
+                if !self.table.inbound_allowed(i, &bytes) {
+                    self.drops.not_allowed += 1;
+                } else if self.filter.inbound(address, &bytes, Instant::now()) {
                     out.to_tunnel.push(bytes);
                 } else {
-                    self.drops.not_allowed += 1;
+                    self.drops.filtered += 1;
+                    if let Some(peer) = self.peers.get_mut(&i) {
+                        peer.filtered.0 += 1;
+                    }
                 }
             }
             Step::DropIpv6 => self.drops.not_allowed += 1,
@@ -1614,5 +1680,163 @@ mod tests {
             .to_string(),
             "100.64.0.2 is now reached at 192.168.1.20:41641"
         );
+    }
+
+    // ------------------------------------------------------ guest port filter
+
+    /// The rules when the laptop is a guest with `ports` on the PC: the
+    /// PC's and the guest's own.
+    fn guest_policies(ports: &[u16]) -> (Policy, Policy) {
+        use nexus_core::device::Role;
+        use nexus_core::proto;
+        let guest_role = Role::guest([(PC_ID, ports.to_vec())]);
+        let record = |device_id, virtual_ip, role| proto::DeviceRecord {
+            device_id,
+            name: String::new(),
+            public_key: PublicKey::from_bytes([7; 32]),
+            virtual_ip,
+            role,
+            endpoint: None,
+            endpoint_updated: None,
+        };
+        let pc = Policy::from_peers(
+            PC_ID,
+            &Role::Owner,
+            &[proto::Peer {
+                device: record(LAPTOP_ID, LAPTOP, guest_role.clone()),
+                reach: proto::Reach::All,
+            }],
+        );
+        let guest = Policy::from_peers(
+            LAPTOP_ID,
+            &guest_role,
+            &[proto::Peer {
+                device: record(PC_ID, PC, Role::Owner),
+                reach: proto::Reach::Ports {
+                    ports: ports.iter().copied().collect(),
+                },
+            }],
+        );
+        (pc, guest)
+    }
+
+    /// A coordinator pair with a session, direct or through the relay.
+    fn connected_pair(relay: bool) -> (Engine, Engine) {
+        let (mut pc, mut laptop) = relay_pair();
+        if relay {
+            let out = pc.check_paths(Instant::now() + Duration::from_secs(13));
+            deliver_all(&mut pc, &mut laptop, Side::Pc, out, false);
+            assert_eq!(path_of(&laptop), PathKind::Relay);
+        } else {
+            // The first initiation went nowhere; a ping sent after it is
+            // queued, so make a fresh one over UDP.
+            let peer = pc.peers.values_mut().next().unwrap();
+            let step = step_of(peer.tunn.format_handshake_initiation(&mut pc.buf, true));
+            let Step::Send(init) = step else {
+                panic!("no handshake initiation");
+            };
+            let out = Output {
+                to_network: vec![(laptop_endpoint(), init)],
+                ..Output::default()
+            };
+            deliver_all(&mut pc, &mut laptop, Side::Pc, out, true);
+            assert_eq!(path_of(&laptop), PathKind::Direct);
+        }
+        assert!(pc.status()[0].last_handshake.is_some());
+        (pc, laptop)
+    }
+
+    /// Hands `packet` to the adapter side of `from` and carries it over;
+    /// returns what the PC and the laptop wrote to their adapters.
+    fn carry(
+        pc: &mut Engine,
+        laptop: &mut Engine,
+        from: Side,
+        packet: &[u8],
+        relay: bool,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let out = match from {
+            Side::Pc => pc.handle_tunnel_packet(packet),
+            Side::Laptop => laptop.handle_tunnel_packet(packet),
+        };
+        let (pc_tun, laptop_tun, _) = deliver_all(pc, laptop, from, out, !relay);
+        (pc_tun, laptop_tun)
+    }
+
+    #[test]
+    fn the_port_filter_guards_direct_and_relayed_packets() {
+        use crate::filter::tests::{icmp, syn, syn_ack};
+        for relay in [false, true] {
+            // The laptop plays a guest with Minecraft on the PC that skips
+            // its own filter, so the PC has to stop it.
+            let (mut pc, mut guest) = connected_pair(relay);
+            pc.set_policy(guest_policies(&[25565]).0);
+
+            let minecraft = syn(LAPTOP, 40000, PC, 25565);
+            let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &minecraft, relay);
+            assert_eq!(pc_tun, vec![minecraft.clone()], "relay: {relay}");
+            for port in [445, 3389] {
+                let p = syn(LAPTOP, 40000, PC, port);
+                let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &p, relay);
+                assert!(pc_tun.is_empty(), "port {port}, relay: {relay}");
+            }
+            let guest_ping = ping(LAPTOP, PC, 9);
+            let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &guest_ping, relay);
+            assert!(pc_tun.is_empty());
+            assert_eq!(pc.filter_drops()[0].inbound, 3);
+            assert_eq!(pc.filter_drops()[0].address, LAPTOP);
+            assert_eq!(pc.drops().filtered, 3);
+
+            // The PC calls the guest and pings it; the answers come back.
+            let call = syn(PC, 50000, LAPTOP, 8080);
+            let (_, guest_tun) = carry(&mut pc, &mut guest, Side::Pc, &call, relay);
+            assert_eq!(guest_tun, vec![call]);
+            let answer = syn_ack(LAPTOP, 8080, PC, 50000);
+            let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &answer, relay);
+            assert_eq!(pc_tun, vec![answer]);
+            let (_, guest_tun) = carry(&mut pc, &mut guest, Side::Pc, &ping(PC, LAPTOP, 1), relay);
+            assert_eq!(guest_tun.len(), 1);
+            let echo_reply = icmp(LAPTOP, PC, 0, 1);
+            let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &echo_reply, relay);
+            assert_eq!(pc_tun, vec![echo_reply]);
+
+            // Access taken away: Minecraft is dropped too.
+            pc.set_policy(guest_policies(&[]).0);
+            let (pc_tun, _) = carry(&mut pc, &mut guest, Side::Laptop, &minecraft, relay);
+            assert!(pc_tun.is_empty());
+            assert_eq!(pc.filter_drops()[0].inbound, 4);
+
+            // The guest's own filter stops 445 before encrypting it.
+            guest.set_policy(guest_policies(&[25565]).1);
+            let out = guest.handle_tunnel_packet(&syn(LAPTOP, 40000, PC, 445));
+            assert_eq!(out, Output::default());
+            assert_eq!(guest.filter_drops()[0].outbound, 1);
+            assert_eq!(guest.filter_drops()[0].inbound, 0);
+            let out = guest.handle_tunnel_packet(&minecraft);
+            assert!(!out.to_network.is_empty() || !out.to_relay.is_empty());
+        }
+    }
+
+    #[test]
+    fn owners_and_static_peers_are_not_filtered() {
+        // Static config: open.
+        let (mut pc, mut laptop) = pair(None);
+        connect(&mut pc, &mut laptop);
+        assert_eq!(pc.policy(), &Policy::open());
+        // A closed policy (before the first sync) lets only answers in.
+        let (mut pc, mut laptop) = connected_pair(false);
+        pc.set_policy(Policy::closed());
+        let (pc_tun, _) = carry(
+            &mut pc,
+            &mut laptop,
+            Side::Laptop,
+            &ping(LAPTOP, PC, 3),
+            false,
+        );
+        assert!(pc_tun.is_empty());
+        assert_eq!(pc.drops().filtered, 1);
+        // Removing the peer forgets its counters and flows.
+        assert!(pc.remove_peer(&laptop.own_public_key()));
+        assert!(pc.filter_drops().is_empty());
     }
 }
