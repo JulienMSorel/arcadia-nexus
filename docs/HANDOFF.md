@@ -63,11 +63,21 @@ Read this before starting any work, and update it when you finish one.
   - Theme and language are saved per user in `%APPDATA%`.
   - **Untested:** the service as admin, the tray icon, and the window with a
     live agent (ONBOARDING 6.4). Latency is not measured yet.
-- Next:
-  - Greg runs the manual tests: 6.1 (LAN ping), 6.2 (hotspot), 6.3
-    (relay) and 6.4 (window, tray, service).
-  - P1-06 (DuckDNS updater and outside port check) is the last phase 1
-    task. It also fills the status band in the window.
+- **P1-06 merged** (PR #13):
+  - DuckDNS: `ArcadiaNexusCoord.exe duckdns set|clear|status`. The token
+    is masked and locked with icacls. The updater runs every 5 min in
+    `serve`.
+  - TCP 8443 is checked through ifconfig.co every 30 min; the check is
+    configurable and can be turned off.
+  - UDP 41641 shows open on evidence of a direct handshake from one of
+    Greg's devices outside the LAN, otherwise "not verified yet".
+  - `GET /v1/server` (owners only) feeds the window's status band.
+  - **Untested:** real calls to DuckDNS and ifconfig.co, and the band with a
+    live agent (ONBOARDING 6.5).
+- **All phase 1 code is merged.** Phase 1 closes when Greg's manual tests
+  pass: 6.1 (LAN ping), 6.2 (hotspot), 6.3 (relay), 6.4 (window, tray,
+  service) and 6.5 (DuckDNS and ports). After that: share project memory
+  and propose phase 2 (invites for friends and Minecraft).
 
 ## 2. Decisions (grill, 2026-12-04)
 
@@ -79,6 +89,8 @@ Read this before starting any work, and update it when you finish one.
 | Network server | Coordinator + relay on Greg's PC, two forwarded ports, DuckDNS, outside port check; movable to a VPS later |
 | Minecraft | Friends install the app and accept an invite; they see only port 25565. No public address without the app |
 | Guest ports | Per owner device: a guest with 25565 on the PC does not see or reach the laptop (decided 2026-12-04) |
+| Relay | Inside the coordinator on TLS 8443 (no third forwarded port); direct first, relay after 12 s (coordinator, 2026-12-04) |
+| Outside port check | TCP 8443 through a public service (ifconfig.co, configurable, can be turned off); UDP 41641 from evidence of Greg's own outside devices, since no public service can verify WireGuard's UDP port (Greg, 2026-12-06) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
