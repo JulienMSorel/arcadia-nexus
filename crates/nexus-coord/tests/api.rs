@@ -10,6 +10,7 @@ use nexus_coord::store::{self, Store};
 use nexus_coord::{cli, server, tls, token};
 use nexus_core::device::{DeviceId, Role};
 use nexus_core::identity::PublicKey;
+use nexus_core::invite::InviteCode;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -394,9 +395,11 @@ fn write_v1_database(dir: &Path, secrets: &[&str; 4], invite: &str) {
         )
         .unwrap();
     }
+    // Made an hour ago, so still valid once invites expire after 24 h
+    // (schema 4).
     conn.execute(
-        "INSERT INTO invites (token_hash, role, ports, created_at) VALUES (?1, 'guest', '25565', 0)",
-        [token::hash(invite)],
+        "INSERT INTO invites (token_hash, role, ports, created_at) VALUES (?1, 'guest', '25565', ?2)",
+        rusqlite::params![token::hash(invite), store::now() - 3600],
     )
     .unwrap();
 }
@@ -514,6 +517,29 @@ fn invite_and_devices_commands() {
     let db = dir.path().join(cli::DB_FILE);
     let key = |s: &str| PublicKey::from_base64(s).unwrap();
 
+    // No address for the codes yet: refused with how to set it, and no
+    // invite is written.
+    let (code, _, stderr) = run_coord(dir.path(), &["invite", "--role", "owner", "--lang", "en"]);
+    assert_eq!(code, Some(1));
+    assert!(
+        stderr.contains("address set example.duckdns.org:8443"),
+        "{stderr}"
+    );
+    let (code, stdout, _) = run_coord(dir.path(), &["address", "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("none is set"), "{stdout}");
+    let (code, stdout, stderr) = run_coord(
+        dir.path(),
+        &["address", "set", "Example.DuckDNS.org:8443", "--lang", "en"],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("example.duckdns.org:8443"), "{stdout}");
+    let (_, stdout, _) = run_coord(dir.path(), &["address", "show", "--lang", "es"]);
+    assert!(
+        stdout.contains("example.duckdns.org:8443") && stdout.contains("address set"),
+        "{stdout}"
+    );
+
     // No devices yet: a hint, and a guest invite naming device 1 fails.
     let (code, stdout, _) = run_coord(dir.path(), &["devices", "--lang", "en"]);
     assert_eq!(code, Some(0));
@@ -527,19 +553,29 @@ fn invite_and_devices_commands() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("There is no device 1"), "{stderr}");
 
-    // An owner invite from the command line registers the PC.
+    // An owner invite from the command line registers the PC: the code
+    // carries the address, the fingerprint and the token.
     let (code, stdout, stderr) = run_coord(dir.path(), &["invite", "--role", "owner"]);
     assert_eq!(code, Some(0), "{stderr}");
-    let token_line = |out: &str| {
-        out.lines()
+    let code_in = |out: &str| {
+        let line = out
+            .lines()
             .map(str::trim)
-            .find(|l| token::is_well_formed(l))
-            .expect("token line")
-            .to_string()
+            .find(|l| l.starts_with("nexus1:"))
+            .expect("code line");
+        let code = InviteCode::parse(line).unwrap();
+        assert_eq!(code.coordinator(), "example.duckdns.org:8443");
+        code
     };
+    let owner_code = code_in(&stdout);
+    assert!(
+        stdout.contains(&owner_code.fingerprint_text()),
+        "the fingerprint printed is the one in the code: {stdout}"
+    );
+    assert!(!stdout.contains(&owner_code.token_text()), "no bare token");
     let pc = Store::open(&db)
         .unwrap()
-        .register(&token_line(&stdout), &key(KEY_PC), "PC")
+        .register(&owner_code.token_text(), &key(KEY_PC), "PC")
         .unwrap();
     assert_eq!(pc.role, Role::Owner);
 
@@ -559,9 +595,14 @@ fn invite_and_devices_commands() {
         stdout.contains("PC #1 (100.64.0.1), ports 25565"),
         "{stdout}"
     );
+    assert!(
+        stdout.contains("Valid until ") && stdout.contains("UTC (in 24 h)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("join --code"), "{stdout}");
     let friend = Store::open(&db)
         .unwrap()
-        .register(&token_line(&stdout), &key(KEY_FRIEND), "Friend")
+        .register(&code_in(&stdout).token_text(), &key(KEY_FRIEND), "Friend")
         .unwrap();
     assert_eq!(friend.role, Role::guest([(DeviceId(1), [25565])]));
 
@@ -607,4 +648,62 @@ fn invite_and_devices_commands() {
     let (_, stdout, _) = run_coord(dir.path(), &["devices", "--lang", "es"]);
     assert!(stdout.contains("IP virtual"), "{stdout}");
     assert!(stdout.contains("persona invitada"), "{stdout}");
+
+    // `invites` lists them; a pending one can be revoked, a used one not.
+    let (code, stdout, stderr) = run_coord(dir.path(), &["invite", "--role", "owner"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let laptop_code = code_in(&stdout);
+    let (code, stdout, _) = run_coord(dir.path(), &["invites", "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("used by PC #1"), "{stdout}");
+    assert!(stdout.contains("used by Friend #2"), "{stdout}");
+    let pending = stdout
+        .lines()
+        .find(|l| l.contains("pending, expires in"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let id = pending.split_whitespace().next().unwrap().to_string();
+    assert!(!stdout.contains("nexus1:"), "{stdout}");
+    let (code, stdout, _) = run_coord(dir.path(), &["invites", "revoke", &id, "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("no longer works"), "{stdout}");
+    assert!(matches!(
+        Store::open(&db)
+            .unwrap()
+            .register(&laptop_code.token_text(), &key(KEY_LAPTOP), "Laptop"),
+        Err(store::StoreError::InviteRevoked)
+    ));
+    let (code, _, stderr) = run_coord(dir.path(), &["invites", "revoke", "1", "--lang", "en"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("already used"), "{stderr}");
+    let (code, _, stderr) = run_coord(dir.path(), &["invites", "revoke", "99", "--lang", "es"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("No existe la invitación 99"), "{stderr}");
+
+    // `devices remove`: the guest goes; the last owner device stays.
+    let (code, stdout, stderr) = run_coord(
+        dir.path(),
+        &["devices", "remove", &friend_id, "--lang", "en"],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Friend (device #2) was removed"),
+        "{stdout}"
+    );
+    assert!(Store::open(&db)
+        .unwrap()
+        .authenticate(&friend.secret)
+        .unwrap()
+        .is_none());
+    let (code, _, stderr) = run_coord(dir.path(), &["devices", "remove", "1", "--lang", "en"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("last own device"), "{stderr}");
+    let (code, _, stderr) = run_coord(dir.path(), &["devices", "remove", "2", "--lang", "en"]);
+    assert_eq!(code, Some(1));
+    assert!(stderr.contains("There is no device 2"), "{stderr}");
+    assert_eq!(Store::open(&db).unwrap().devices().unwrap().len(), 1);
+
+    // `address clear` goes back to DuckDNS (none here).
+    let (code, stdout, _) = run_coord(dir.path(), &["address", "clear", "--lang", "en"]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("none is set"), "{stdout}");
 }
