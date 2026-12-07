@@ -3,7 +3,7 @@
 //! ```text
 //! ArcadiaNexus.exe [window] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe service install|uninstall|start|stop [--data-dir DIR] [--lang en|es]
-//! ArcadiaNexus.exe join --code nexus1:...
+//! ArcadiaNexus.exe join --code nexus1:... [--coordinator HOST:8443]
 //!                       [--name NAME] [--advertise HOST:PORT] [--port 41641]
 //!                       [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
@@ -12,8 +12,10 @@
 //!
 //! `--code` is the one line `ArcadiaNexusCoord.exe invite` prints
 //! ([`nexus_core::invite`]); it carries the same three values as the older
-//! `--coordinator/--fingerprint/--invite` form, which still works. The two
-//! forms cannot be mixed.
+//! `--coordinator/--fingerprint/--invite` form, which still works. With
+//! `--code`, `--coordinator` only overrides the address (the PC that runs
+//! the coordinator joins through `127.0.0.1:8443`); `--fingerprint` and
+//! `--invite` are refused.
 //!
 //! ```text
 //! ArcadiaNexus.exe run    [--data-dir DIR] [--lang en|es]
@@ -227,19 +229,23 @@ fn parse_join(common: Common, values: &[(&str, String)]) -> Result<Command, CliE
     };
     let need = |flag: &'static str| get(flag).ok_or_else(|| err("agent.cli.missing_flag", flag));
 
-    let parts = ["--coordinator", "--fingerprint", "--invite"];
-    let has_parts = parts.iter().any(|p| get(p).is_some());
+    // With `--code`, `--coordinator` may still override the address (the
+    // PC that runs the coordinator joins through 127.0.0.1:8443); the
+    // fingerprint and the token come only from the code.
+    let secrets_given = get("--fingerprint").is_some() || get("--invite").is_some();
     let (coordinator, fingerprint, invite) = match get("--code") {
-        Some(_) if has_parts => return Err(err("agent.cli.code_or_parts", "")),
+        Some(_) if secrets_given => return Err(err("agent.cli.code_or_parts", "")),
         Some(code) => {
             let code = InviteCode::parse(&code).map_err(code_error)?;
             (
-                code.coordinator(),
+                get("--coordinator").unwrap_or_else(|| code.coordinator()),
                 code.fingerprint_text(),
                 code.token_text(),
             )
         }
-        None if !has_parts => return Err(err("agent.cli.missing_flag", "--code")),
+        None if !secrets_given && get("--coordinator").is_none() => {
+            return Err(err("agent.cli.missing_flag", "--code"))
+        }
         None => (
             need("--coordinator")?,
             need("--fingerprint")?,
@@ -637,19 +643,29 @@ mod tests {
     }
 
     #[test]
-    fn join_takes_a_code_or_the_three_parts_not_both() {
+    fn join_takes_a_code_or_the_three_parts() {
         let code = code();
-        for part in [
-            "--coordinator example.duckdns.org:8443",
-            &format!("--fingerprint {FP}"),
-            &format!("--invite {TOKEN}"),
-        ] {
+        for part in [&format!("--fingerprint {FP}"), &format!("--invite {TOKEN}")] {
             assert_eq!(
                 parse(&args(&format!("join --code {code} {part}"))),
                 Err(err("agent.cli.code_or_parts", "")),
                 "{part}"
             );
         }
+        // Only the address may be overridden: the PC with the coordinator
+        // joins through 127.0.0.1.
+        let Ok(Command::Join(j)) = parse(&args(&format!(
+            "join --code {code} --coordinator 127.0.0.1:8443 --advertise example.duckdns.org:41641"
+        ))) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "127.0.0.1:8443");
+        assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+        assert_eq!(j.invite, TOKEN);
+        assert_eq!(
+            parse(&args(&format!("join --code {code} --coordinator nope"))),
+            Err(err("agent.cli.bad_coordinator", "nope"))
+        );
         assert_eq!(
             parse(&args("join --name Laptop")),
             Err(err("agent.cli.missing_flag", "--code"))
