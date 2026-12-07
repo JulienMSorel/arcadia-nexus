@@ -47,14 +47,31 @@ pub enum FetchError {
     /// Not an `http://` or `https://` URL with a host.
     BadUrl,
     /// `http://` to a host that is not loopback.
-    Insecure { host: String },
+    Insecure {
+        host: String,
+    },
     /// No trusted root certificates could be loaded from the system.
     NoRoots,
-    Resolve { host: String, error: String },
-    Connect { host: String, error: String },
-    Tls { host: String, error: String },
-    Io { host: String, error: String },
-    BadResponse { host: String, error: String },
+    Resolve {
+        host: String,
+        error: String,
+    },
+    Connect {
+        host: String,
+        error: String,
+    },
+    Tls {
+        host: String,
+        error: String,
+    },
+    Io {
+        host: String,
+        error: String,
+    },
+    BadResponse {
+        host: String,
+        error: String,
+    },
 }
 
 impl fmt::Display for FetchError {
@@ -303,11 +320,7 @@ impl HttpFetch {
         }
     }
 
-    fn read_answer(
-        &self,
-        stream: &mut impl Read,
-        host: &str,
-    ) -> Result<Response, FetchError> {
+    fn read_answer(&self, stream: &mut impl Read, host: &str) -> Result<Response, FetchError> {
         let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -454,7 +467,10 @@ mod tests {
         assert_eq!(u.host_header(), "www.duckdns.org");
 
         let u = parse_url("HTTPS://ifconfig.co/port/8443").unwrap();
-        assert_eq!((u.host.as_str(), u.target.as_str()), ("ifconfig.co", "/port/8443"));
+        assert_eq!(
+            (u.host.as_str(), u.target.as_str()),
+            ("ifconfig.co", "/port/8443")
+        );
         let u = parse_url("https://example.org").unwrap();
         assert_eq!(u.target, "/");
         let u = parse_url("https://example.org?x=1#frag").unwrap();
@@ -521,7 +537,10 @@ mod tests {
         assert!(parse_response(part, true).is_err());
 
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n3\r\n\nx\n\r\n0\r\n\r\n";
-        assert_eq!(parse_response(chunked, false).unwrap().unwrap().body, b"OK\nx\n");
+        assert_eq!(
+            parse_response(chunked, false).unwrap().unwrap().body,
+            b"OK\nx\n"
+        );
         let eof = b"HTTP/1.0 429 Too Many Requests\r\n\r\nslow down";
         assert_eq!(parse_response(eof, false).unwrap(), None);
         let r = parse_response(eof, true).unwrap().unwrap();

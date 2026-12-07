@@ -112,7 +112,11 @@ impl Schedule {
 
     /// Records a run at `now`; returns the wait until the next one.
     pub fn done(&mut self, ok: bool, now: i64) -> Duration {
-        self.failures = if ok { 0 } else { self.failures.saturating_add(1) };
+        self.failures = if ok {
+            0
+        } else {
+            self.failures.saturating_add(1)
+        };
         let wait = self.delay(self.failures);
         self.next = Some(now.saturating_add(wait.as_secs() as i64));
         wait
@@ -276,9 +280,7 @@ mod tests {
         assert_eq!(s.interval, Duration::from_secs(60));
 
         let mut p = Schedule::new(Duration::from_secs(1800), PORT_CHECK_MAX_DELAY);
-        let waits: Vec<u64> = (0..7)
-            .map(|_| p.done(false, NOW).as_secs() / 60)
-            .collect();
+        let waits: Vec<u64> = (0..7).map(|_| p.done(false, NOW).as_secs() / 60).collect();
         assert_eq!(waits, [30, 60, 120, 240, 360, 360, 360]);
         p.postpone(NOW + 7);
         assert!(!p.is_due(NOW + 6) && p.is_due(NOW + 7));
@@ -398,24 +400,79 @@ mod tests {
             }
         );
         // Also before DuckDNS knows the public IP, and from the public IP.
-        assert!(accept_evidence(&pc, loopback, pc_endpoint, None, &hotspot, &devices, NOW).is_some());
-        assert!(accept_evidence(&pc, ip("203.0.113.7"), pc_endpoint, public, &hotspot, &devices, NOW).is_some());
+        assert!(
+            accept_evidence(&pc, loopback, pc_endpoint, None, &hotspot, &devices, NOW).is_some()
+        );
+        assert!(accept_evidence(
+            &pc,
+            ip("203.0.113.7"),
+            pc_endpoint,
+            public,
+            &hotspot,
+            &devices,
+            NOW
+        )
+        .is_some());
         // A guest peer counts too: it is still an outside device.
-        assert!(accept_evidence(&pc, loopback, pc_endpoint, public, &ev(3, "198.51.100.20:1", 5), &devices, NOW).is_some());
+        assert!(accept_evidence(
+            &pc,
+            loopback,
+            pc_endpoint,
+            public,
+            &ev(3, "198.51.100.20:1", 5),
+            &devices,
+            NOW
+        )
+        .is_some());
 
         let refused = [
             // Not the host: the laptop away from home reporting its peers.
-            (laptop.clone(), ip("198.51.100.9"), "198.51.100.9:41641".parse().unwrap(), ev(1, "203.0.113.7:41641", 5)),
+            (
+                laptop.clone(),
+                ip("198.51.100.9"),
+                "198.51.100.9:41641".parse().unwrap(),
+                ev(1, "203.0.113.7:41641", 5),
+            ),
             // A guest is never the host.
             (friend.clone(), loopback, pc_endpoint, hotspot),
             // Peer on the LAN, behind carrier NAT, at the PC's own public IP.
-            (pc.clone(), loopback, pc_endpoint, ev(2, "192.168.1.30:41641", 5)),
-            (pc.clone(), loopback, pc_endpoint, ev(2, "100.70.1.2:41641", 5)),
-            (pc.clone(), loopback, pc_endpoint, ev(2, "203.0.113.7:50000", 5)),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(2, "192.168.1.30:41641", 5),
+            ),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(2, "100.70.1.2:41641", 5),
+            ),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(2, "203.0.113.7:50000", 5),
+            ),
             // Too old, unknown peer, itself.
-            (pc.clone(), loopback, pc_endpoint, ev(2, "198.51.100.9:50000", RECENT_HANDSHAKE_SECS + 1)),
-            (pc.clone(), loopback, pc_endpoint, ev(9, "198.51.100.9:50000", 5)),
-            (pc.clone(), loopback, pc_endpoint, ev(1, "198.51.100.9:50000", 5)),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(2, "198.51.100.9:50000", RECENT_HANDSHAKE_SECS + 1),
+            ),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(9, "198.51.100.9:50000", 5),
+            ),
+            (
+                pc.clone(),
+                loopback,
+                pc_endpoint,
+                ev(1, "198.51.100.9:50000", 5),
+            ),
         ];
         for (caller, source, endpoint, evidence) in refused {
             assert_eq!(

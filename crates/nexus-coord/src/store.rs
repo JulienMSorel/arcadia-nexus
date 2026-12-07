@@ -573,7 +573,10 @@ mod tests {
         assert_eq!(store.server_record::<Vec<u32>>("k").unwrap(), None);
         store.set_server_record("k", &vec![1u32]).unwrap();
         store.set_server_record("k", &vec![2u32, 3]).unwrap();
-        assert_eq!(store.server_record::<Vec<u32>>("k").unwrap(), Some(vec![2, 3]));
+        assert_eq!(
+            store.server_record::<Vec<u32>>("k").unwrap(),
+            Some(vec![2, 3])
+        );
         // A record of another shape reads as missing.
         assert_eq!(store.server_record::<String>("k").unwrap(), None);
         store.clear_server_record("k").unwrap();

@@ -110,8 +110,18 @@ mod tests {
     fn other_shapes_and_garbage() {
         assert!(parse_answer(r#"{"open": true}"#, 1).unwrap().reachable);
         assert!(parse_answer(r#"{"status": "OPEN"}"#, 1).unwrap().reachable);
-        assert!(!parse_answer(r#"{"status": "closed"}"#, 1).unwrap().reachable);
-        for bad in ["", "<html>", "[]", r#"{"status":"maybe"}"#, r#"{"reachable":"yes"}"#] {
+        assert!(
+            !parse_answer(r#"{"status": "closed"}"#, 1)
+                .unwrap()
+                .reachable
+        );
+        for bad in [
+            "",
+            "<html>",
+            "[]",
+            r#"{"status":"maybe"}"#,
+            r#"{"reachable":"yes"}"#,
+        ] {
             assert!(parse_answer(bad, 1).is_err(), "{bad}");
         }
     }

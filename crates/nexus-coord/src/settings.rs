@@ -99,7 +99,10 @@ pub struct LoadedSettings {
 pub enum SettingsError {
     /// Not TOML at all.
     Syntax { file: PathBuf, error: String },
-    Io { file: PathBuf, error: std::io::Error },
+    Io {
+        file: PathBuf,
+        error: std::io::Error,
+    },
     /// `duckdns.toml` without a valid domain or token.
     BadDuckDns { file: PathBuf },
 }
@@ -326,7 +329,11 @@ fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<Opt
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, b"")?;
-    let warning = if private { restrict_access(&tmp).err() } else { None };
+    let warning = if private {
+        restrict_access(&tmp).err()
+    } else {
+        None
+    };
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(warning)
@@ -366,7 +373,8 @@ fn restrict_access(path: &Path) -> Result<(), String> {
 #[cfg(not(windows))]
 fn restrict_access(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -402,10 +410,7 @@ mod tests {
         "#;
         let l = parse_settings(Some(text)).unwrap();
         assert!(l.needs_save);
-        assert_eq!(
-            l.reset,
-            ["port_check_enabled", "port_check_interval_mins"]
-        );
+        assert_eq!(l.reset, ["port_check_enabled", "port_check_interval_mins"]);
         assert!(l.settings.port_check_enabled, "reset to the default");
         assert_eq!(l.settings.port_check_interval_mins, 1);
         assert_eq!(l.settings.tcp_port_for(8443), 9443);
@@ -426,10 +431,16 @@ mod tests {
         assert_eq!(parse_duckdns(&text).unwrap(), Some(d.clone()));
         assert!(!format!("{d:?}").contains(TOKEN));
         // Domains as one string, or bad values: read or refused.
-        let one = parse_duckdns(&format!("domains = \"Example.duckdns.org\"\ntoken = \"{TOKEN}\"")).unwrap();
+        let one = parse_duckdns(&format!(
+            "domains = \"Example.duckdns.org\"\ntoken = \"{TOKEN}\""
+        ))
+        .unwrap();
         assert_eq!(one.unwrap().domains, ["example"]);
         assert_eq!(parse_duckdns("domains = [\"example\"]").unwrap(), None);
-        assert_eq!(parse_duckdns(&format!("token = \"{TOKEN}\"")).unwrap(), None);
+        assert_eq!(
+            parse_duckdns(&format!("token = \"{TOKEN}\"")).unwrap(),
+            None
+        );
         assert_eq!(
             parse_duckdns(&format!("domains = [\"example\"]\ntoken = \"nope\"")).unwrap(),
             None

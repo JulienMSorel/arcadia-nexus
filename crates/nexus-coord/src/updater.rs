@@ -139,7 +139,10 @@ pub fn check_port(
     if let Some(at) = check_allowed_at(last, now) {
         return Err(CheckError::TooSoon(at));
     }
-    let duck = store.server_record::<DuckDnsRecord>(KEY_DUCKDNS).ok().flatten();
+    let duck = store
+        .server_record::<DuckDnsRecord>(KEY_DUCKDNS)
+        .ok()
+        .flatten();
     let ip = outside::public_ip(duck.as_ref(), stored.as_ref());
     let url =
         portcheck::check_url(&settings.port_check_url, port, ip).ok_or(CheckError::NeedsIp)?;
@@ -149,8 +152,7 @@ pub fn check_port(
     if response.status != 200 {
         return Err(CheckError::Service(format!("HTTP {}", response.status)));
     }
-    let answer =
-        portcheck::parse_answer(&response.text(), port).map_err(CheckError::Service)?;
+    let answer = portcheck::parse_answer(&response.text(), port).map_err(CheckError::Service)?;
     let record = TcpRecord {
         port,
         state: if answer.reachable {
@@ -242,7 +244,8 @@ impl Updater {
                     || s.port_check_interval_mins != self.settings.port_check_interval_mins
                     || s.tcp_port != self.settings.tcp_port
                 {
-                    self.port_schedule.reset(minutes(s.port_check_interval_mins));
+                    self.port_schedule
+                        .reset(minutes(s.port_check_interval_mins));
                 }
                 self.settings = s;
             }
@@ -455,7 +458,11 @@ mod tests {
         let (dir, store, fetch, mut up) = setup();
         set_duckdns(&dir);
         fetch.answer(DUCK, 200, "OK\n203.0.113.7\n\nUPDATED");
-        fetch.answer(PORT, 200, r#"{"ip":"203.0.113.7","port":8443,"reachable":true}"#);
+        fetch.answer(
+            PORT,
+            200,
+            r#"{"ip":"203.0.113.7","port":8443,"reachable":true}"#,
+        );
 
         let events = up.step(NOW);
         assert_eq!(
@@ -481,7 +488,10 @@ mod tests {
         let rec: DuckDnsRecord = store.server_record(KEY_DUCKDNS).unwrap().unwrap();
         assert_eq!(rec.result, DuckDnsResult::Ok);
         let tcp: TcpRecord = store.server_record(KEY_TCP).unwrap().unwrap();
-        assert_eq!((tcp.port, tcp.state, tcp.checked), (8443, PortState::Open, NOW));
+        assert_eq!(
+            (tcp.port, tcp.state, tcp.checked),
+            (8443, PortState::Open, NOW)
+        );
 
         // Nothing due 4 min later; DuckDNS again at 5 min (quietly: same
         // IP), the port check at 30 min.
@@ -536,13 +546,19 @@ mod tests {
         fetch.answer(DUCK, 200, "OK\n203.0.113.7\n\nUPDATED");
         fetch.answer(PORT, 200, r#"{"port":8443,"reachable":true}"#);
         up.step(NOW);
-        assert!(fetch.asked().iter().all(|u| !u.starts_with(DUCK)), "not set up");
+        assert!(
+            fetch.asked().iter().all(|u| !u.starts_with(DUCK)),
+            "not set up"
+        );
         set_duckdns(&dir);
         let events = up.step(NOW + 5);
         assert!(matches!(&events[0], OutsideEvent::DuckDnsOk { .. }));
         settings::clear_duckdns(dir.path()).unwrap();
         assert_eq!(up.step(NOW + 10), [OutsideEvent::DuckDnsOff]);
-        assert_eq!(store.server_record::<DuckDnsRecord>(KEY_DUCKDNS).unwrap(), None);
+        assert_eq!(
+            store.server_record::<DuckDnsRecord>(KEY_DUCKDNS).unwrap(),
+            None
+        );
         // A broken file is reported once.
         std::fs::write(dir.path().join(settings::DUCKDNS_FILE), "token = 1").unwrap();
         assert!(matches!(

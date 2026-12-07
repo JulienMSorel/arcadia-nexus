@@ -106,9 +106,7 @@ impl Answer {
     /// The public IP the answer reports (IPv4 first).
     pub fn public_ip(&self) -> Option<IpAddr> {
         match self {
-            Answer::Ok { ipv4, ipv6, .. } => ipv4
-                .map(IpAddr::V4)
-                .or_else(|| ipv6.map(IpAddr::V6)),
+            Answer::Ok { ipv4, ipv6, .. } => ipv4.map(IpAddr::V4).or_else(|| ipv6.map(IpAddr::V6)),
             Answer::Ko => None,
         }
     }
@@ -152,7 +150,16 @@ mod tests {
             Some("example")
         );
         assert_eq!(normalize_domain("my-pc-2").as_deref(), Some("my-pc-2"));
-        for bad in ["", "-x", "x-", "a.b", "a b", "ñandú", "example.com", &"x".repeat(64)] {
+        for bad in [
+            "",
+            "-x",
+            "x-",
+            "a.b",
+            "a b",
+            "ñandú",
+            "example.com",
+            &"x".repeat(64),
+        ] {
             assert_eq!(normalize_domain(bad), None, "{bad}");
         }
         assert_eq!(
@@ -166,12 +173,21 @@ mod tests {
 
     #[test]
     fn tokens_are_uuids_and_shown_redacted() {
-        assert_eq!(normalize_token(&format!(" {TOKEN} ")).as_deref(), Some(TOKEN));
+        assert_eq!(
+            normalize_token(&format!(" {TOKEN} ")).as_deref(),
+            Some(TOKEN)
+        );
         assert_eq!(
             normalize_token("ABCDEF00-0000-0000-0000-00000000ABCD").as_deref(),
             Some("abcdef00-0000-0000-0000-00000000abcd")
         );
-        for bad in ["", "token", "00000000000000000000000000000000", "0000000-00000-0000-0000-000000000000", "g0000000-0000-0000-0000-000000000000"] {
+        for bad in [
+            "",
+            "token",
+            "00000000000000000000000000000000",
+            "0000000-00000-0000-0000-000000000000",
+            "g0000000-0000-0000-0000-000000000000",
+        ] {
             assert_eq!(normalize_token(bad), None, "{bad}");
         }
         let shown = redact_token("abcdef00-0000-0000-0000-00000000abcd");
@@ -181,13 +197,19 @@ mod tests {
 
     #[test]
     fn update_url_has_domains_token_and_empty_ip() {
-        let url = update_url(DEFAULT_UPDATE_URL, &["example".into(), "other".into()], TOKEN);
+        let url = update_url(
+            DEFAULT_UPDATE_URL,
+            &["example".into(), "other".into()],
+            TOKEN,
+        );
         assert_eq!(
             url,
             format!("https://www.duckdns.org/update?domains=example,other&token={TOKEN}&ip=&verbose=true")
         );
-        assert!(update_url("http://127.0.0.1:9/update?x=1", &["a".into()], TOKEN)
-            .starts_with("http://127.0.0.1:9/update?x=1&domains=a&"));
+        assert!(
+            update_url("http://127.0.0.1:9/update?x=1", &["a".into()], TOKEN)
+                .starts_with("http://127.0.0.1:9/update?x=1&domains=a&")
+        );
     }
 
     #[test]
@@ -216,6 +238,8 @@ mod tests {
         assert_eq!(parse_answer("KO").unwrap(), Answer::Ko);
         assert_eq!(Answer::Ko.public_ip(), None);
         assert!(parse_answer("").is_err());
-        assert!(parse_answer("<html>blocked</html>").unwrap_err().contains("unexpected"));
+        assert!(parse_answer("<html>blocked</html>")
+            .unwrap_err()
+            .contains("unexpected"));
     }
 }

@@ -6,6 +6,9 @@
 //! ArcadiaNexusCoord.exe invite --role guest --device ID --ports 25565[,25566] [--device ID --ports ...] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe devices [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe fingerprint [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe status [--check] [--port 8443] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe duckdns set --domain NAME[,NAME2] --token TOKEN [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe duckdns clear|status [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe help | version
 //! ```
 //!
@@ -20,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use nexus_core::device::{DeviceId, Role};
 
-use crate::api;
 use crate::i18n::Lang;
+use crate::{api, duckdns};
 
 /// Default TCP port of the API.
 pub const DEFAULT_PORT: u16 = 8443;
@@ -58,8 +61,37 @@ pub enum Command {
     Fingerprint {
         common: Common,
     },
+    /// DuckDNS name, public IP and the outside port checks; `check` runs
+    /// the TCP check now (on `port`, else the configured one).
+    Status {
+        common: Common,
+        check: bool,
+        port: Option<u16>,
+    },
+    /// Saves the DuckDNS domains (labels) and token.
+    DuckDnsSet {
+        common: Common,
+        domains: Vec<String>,
+        token: SecretToken,
+    },
+    DuckDnsClear {
+        common: Common,
+    },
+    DuckDnsStatus {
+        common: Common,
+    },
     Help,
     Version,
+}
+
+/// The DuckDNS token from the command line. `Debug` hides it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretToken(pub String);
+
+impl std::fmt::Debug for SecretToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretToken(<redacted>)")
+    }
 }
 
 /// A command line mistake: an i18n key (`coord.cli.*`) and the offending
@@ -96,11 +128,24 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     let Some((cmd, rest)) = args.split_first() else {
         return Ok(Command::Help);
     };
-    let cmd = cmd.as_str();
+    let mut cmd = cmd.as_str();
+    let mut rest = rest;
     match cmd {
         "help" | "--help" | "-h" | "/?" => return Ok(Command::Help),
         "version" | "--version" | "-V" => return Ok(Command::Version),
-        "serve" | "invite" | "devices" | "fingerprint" => {}
+        "serve" | "invite" | "devices" | "fingerprint" | "status" => {}
+        "duckdns" => {
+            let (sub, after) = rest
+                .split_first()
+                .ok_or_else(|| err("coord.cli.duckdns_action", ""))?;
+            cmd = match sub.as_str() {
+                "set" => "duckdns set",
+                "clear" => "duckdns clear",
+                "status" => "duckdns status",
+                other => return Err(err("coord.cli.duckdns_action", other)),
+            };
+            rest = after;
+        }
         other => return Err(err("coord.cli.unknown_command", other)),
     }
 
@@ -110,6 +155,9 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     let mut role: Option<RoleKind> = None;
     // `--device` / `--ports` pairs, in order.
     let mut access: Vec<(DeviceId, Option<BTreeSet<u16>>)> = Vec::new();
+    let mut check = false;
+    let mut domains: Option<Vec<String>> = None;
+    let mut token: Option<String> = None;
 
     let mut i = 0;
     while i < rest.len() {
@@ -121,10 +169,24 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         let allowed: &[&str] = match cmd {
             "serve" => &["--data-dir", "--lang", "--listen", "--port"],
             "invite" => &["--data-dir", "--lang", "--role", "--device", "--ports"],
+            "status" => &["--data-dir", "--lang", "--check", "--port"],
+            "duckdns set" => &["--data-dir", "--lang", "--domain", "--token"],
             _ => &["--data-dir", "--lang"],
         };
         if !allowed.contains(&flag) {
-            return Err(err("coord.cli.unknown_flag", arg));
+            // Never echo a token typed in the wrong place.
+            let shown = if arg.starts_with("--token") {
+                "--token"
+            } else {
+                arg
+            };
+            return Err(err("coord.cli.unknown_flag", shown));
+        }
+        // The only flag without a value.
+        if flag == "--check" && inline.is_none() {
+            check = true;
+            i += 1;
+            continue;
         }
         let value = match inline {
             Some(v) => v,
@@ -168,6 +230,20 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                     .map_err(|_| err("coord.cli.bad_device", &value))?;
                 access.push((DeviceId(id), None));
             }
+            "--domain" => {
+                domains = Some(
+                    duckdns::parse_domains(&value)
+                        .ok_or_else(|| err("coord.cli.bad_domain", &value))?,
+                )
+            }
+            "--token" => {
+                // The value is a secret: never part of the error.
+                token = Some(
+                    duckdns::normalize_token(&value)
+                        .ok_or_else(|| err("coord.cli.bad_token", ""))?,
+                )
+            }
+            "--check" => return Err(err("coord.cli.unknown_flag", arg)),
             "--ports" => {
                 let ports = api::parse_ports(&value)
                     .filter(|p| !p.is_empty())
@@ -200,6 +276,18 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
             Ok(Command::Invite { common, role })
         }
         "devices" => Ok(Command::Devices { common }),
+        "status" => Ok(Command::Status {
+            common,
+            check,
+            port,
+        }),
+        "duckdns set" => Ok(Command::DuckDnsSet {
+            common,
+            domains: domains.ok_or_else(|| err("coord.cli.missing_domain", ""))?,
+            token: SecretToken(token.ok_or_else(|| err("coord.cli.missing_token", ""))?),
+        }),
+        "duckdns clear" => Ok(Command::DuckDnsClear { common }),
+        "duckdns status" => Ok(Command::DuckDnsStatus { common }),
         _ => Ok(Command::Fingerprint { common }),
     }
 }
@@ -396,6 +484,91 @@ mod tests {
                     lang: Some(Lang::Es)
                 }
             }
+        );
+    }
+
+    const TOKEN: &str = "00000000-0000-0000-0000-000000000000";
+
+    #[test]
+    fn duckdns_commands() {
+        assert_eq!(
+            parse(&args(&format!(
+                "duckdns set --domain Example.duckdns.org,other --token {TOKEN}"
+            )))
+            .unwrap(),
+            Command::DuckDnsSet {
+                common: Common::default(),
+                domains: vec!["example".into(), "other".into()],
+                token: SecretToken(TOKEN.into()),
+            }
+        );
+        assert!(matches!(
+            parse(&args("duckdns clear --lang es")).unwrap(),
+            Command::DuckDnsClear { .. }
+        ));
+        assert!(matches!(
+            parse(&args("duckdns status")).unwrap(),
+            Command::DuckDnsStatus { .. }
+        ));
+        let key = |s: &str| parse(&args(s)).unwrap_err().key;
+        assert_eq!(key("duckdns"), "coord.cli.duckdns_action");
+        assert_eq!(key("duckdns update"), "coord.cli.duckdns_action");
+        assert_eq!(
+            key(&format!("duckdns set --token {TOKEN}")),
+            "coord.cli.missing_domain"
+        );
+        assert_eq!(
+            key("duckdns set --domain example"),
+            "coord.cli.missing_token"
+        );
+        assert_eq!(
+            key(&format!("duckdns set --domain a.b --token {TOKEN}")),
+            "coord.cli.bad_domain"
+        );
+        assert_eq!(key("duckdns clear --domain x"), "coord.cli.unknown_flag");
+    }
+
+    #[test]
+    fn tokens_never_show_up_in_errors_or_debug() {
+        let bad = parse(&args(
+            "duckdns set --domain example --token my-secret-value",
+        ))
+        .unwrap_err();
+        assert_eq!(bad.key, "coord.cli.bad_token");
+        assert!(!bad.value.contains("my-secret"));
+        let misplaced = parse(&args(&format!("status --token={TOKEN}"))).unwrap_err();
+        assert_eq!(misplaced.value, "--token");
+        let cmd = parse(&args(&format!(
+            "duckdns set --domain example --token {TOKEN}"
+        )))
+        .unwrap();
+        assert!(!format!("{cmd:?}").contains(TOKEN));
+    }
+
+    #[test]
+    fn status_command() {
+        assert_eq!(
+            parse(&args("status")).unwrap(),
+            Command::Status {
+                common: Common::default(),
+                check: false,
+                port: None
+            }
+        );
+        assert_eq!(
+            parse(&args("status --check --port 9443 --lang es")).unwrap(),
+            Command::Status {
+                common: Common {
+                    data_dir: None,
+                    lang: Some(Lang::Es)
+                },
+                check: true,
+                port: Some(9443)
+            }
+        );
+        assert_eq!(
+            parse(&args("status --listen 1.2.3.4:1")).unwrap_err().key,
+            "coord.cli.unknown_flag"
         );
     }
 
