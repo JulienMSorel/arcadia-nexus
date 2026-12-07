@@ -74,7 +74,7 @@ private key never leaves it.
 | Crate | Kind | Holds |
 |-------|------|-------|
 | `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
-| `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, static test-config tunnel (section 6.1); later hole punching |
+| `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, guest port filter on every device (P2-01), static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
 | `nexus-ports` | lib | per-guest port sharing, Minecraft server status |
@@ -363,6 +363,7 @@ SHA-256 fingerprint, no CA check; request and answer types are
 (pure: `desired_peers`, `endpoint_from_advertised`,
 `endpoint_from_whoami`, `retry_delay`; I/O: `Agent::step`/`run`),
 `path` (pure per-peer direct/relay state machine, `PathTiming`),
+`filter` (pure guest port filter, below),
 `relay_client` (pure: upgrade request, `101` parsing, backoff; I/O:
 `RelayClient`, one TLS connection with a 512-datagram queue and a reader
 thread), `transport` (sends an engine `Output` over UDP or the relay),
@@ -392,9 +393,60 @@ status after a sync, `relay_e2e` that a guest does not, and a unit test
 picks the outside evidence from an engine status. Unit tests cover the frame codec (`nexus-core`), the path
 state machine and the engine on the relay (switch, probe back, failed
 probe, relayed packets only from the peer's own device).
+`tests/filter_e2e.rs` checks the guest port filter (below).
 `cargo test -p nexus-app` covers the command
 line, the data folder files, the config upgrade on load and every text
 in en and es.
+
+#### Guest port filter (P2-01)
+
+The coordinator's peers list is not the only guard: every device's
+engine filters packets per peer (`nexus_net::filter`), so a guest with
+a tunnel to the PC still reaches only its ports (CLAUDE.md rule 3).
+
+- **Owner device, from a guest** (after decryption, direct or relayed,
+  before the adapter): only IPv4 TCP/UDP to this device's virtual IP on
+  a port in `role.access[this device id]`, or replies to a flow this
+  device opened towards the guest (TCP, UDP, ICMP echo reply to our own
+  ping). Dropped: other ports, ICMP the guest starts (and ICMP errors),
+  IPv4 fragments, IPv6, broadcast/multicast, other destinations,
+  malformed packets. To the guest: not limited (owners may reach guests).
+- **Guest device, to an owner** (from the adapter, before encryption;
+  defence in depth): only TCP/UDP to that owner's virtual IP on a port in
+  its `reach`, or replies to a flow the owner opened. From owners: not
+  limited.
+- **Owner to owner** and static test-config peers (section 6.1): no
+  filter.
+- **Before the first sync** (peers cached in `peers.json`, whose roles are
+  not stored), every coordinator peer may only answer flows this device
+  opened (fail closed). The PC that hosts the coordinator syncs at once;
+  a device that cannot reach the coordinator at start gets no inbound
+  connections from other devices until it can.
+- **Live**: the agent hands the engine new rules (`Policy::from_peers`)
+  at every sync, before applying peer changes, under the same lock. A
+  removed port applies to the next packet; flows a guest opened are never
+  tracked, so they stop at once.
+- **Flows** this device opens towards a filtered peer are tracked by
+  5-tuple: TCP opens with a SYN (60 s until answered, 2 h 5 min idle once
+  answered, 30 s after FIN/RST), UDP 180 s idle, ICMP echo 30 s. A packet
+  from a port the peer may reach anyway (an answer to its own allowed
+  traffic) opens nothing. At most 4096 flows: expired ones go first, then
+  the one idle longest. Flows of a removed peer are forgotten.
+- **Counters**: `DropCounts::filtered` (total, in the status line) and
+  `Engine::filter_drops()` (inbound/outbound per peer) for the app to
+  show later. Packet contents are never logged.
+
+Tests: unit tests in `filter` (parser: options, truncation, bad lengths,
+fragments, random input; policy per direction and per device, live
+update; flow tracker: replies, timeouts, table bound) and in `engine`
+(direct and relayed). `tests/filter_e2e.rs`: the real coordinator, PC
+and laptop (owners) and a guest with 25565 on the PC over UDP on
+localhost. The guest's SYN to PC:25565 arrives; 445 and 3389 are stopped
+by the guest itself and, with the guest's filter off, by the PC; nothing
+reaches the laptop (no route, and a tunnel the guest builds itself is
+filtered by the laptop); the PC opens a TCP flow and pings the guest and
+gets the answers; after the PC's access for the guest is removed,
+25565 is dropped too; PC to laptop is untouched.
 
 ### `nexus-app` window, tray icon and service (P1-07)
 
