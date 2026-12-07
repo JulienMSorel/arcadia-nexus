@@ -4,6 +4,7 @@
 pub mod config;
 pub mod device;
 pub mod identity;
+pub mod invite;
 pub mod permissions;
 pub mod proto;
 pub mod vip;
