@@ -76,8 +76,15 @@ Read this before starting any work, and update it when you finish one.
     live agent (ONBOARDING 6.5).
 - **All phase 1 code is merged.** Phase 1 closes when Greg's manual tests
   pass: 6.1 (LAN ping), 6.2 (hotspot), 6.3 (relay), 6.4 (window, tray,
-  service) and 6.5 (DuckDNS and ports). After that: share project memory
-  and propose phase 2 (invites for friends and Minecraft).
+  service) and 6.5 (DuckDNS and ports). After that: share project memory.
+- **Phase 2 is planned** (TASKS.md, 2026-12-07). Known gap, fixed first by
+  P2-01: owner devices do not filter packets from guests yet. Today only
+  the coordinator's peers list limits what a guest sees, so a joined guest
+  could reach any port on the PC. Invite no friends before P2-01 is
+  merged.
+- Open point for P2-05: embedding `wintun.dll` in the exe uses Wintun's
+  prebuilt-binaries licence (redistribution of the unmodified DLL), which
+  is not on CLAUDE.md's list. Ask Greg before P2-05 starts.
 
 ## 2. Decisions (grill, 2026-12-04)
 
@@ -91,6 +98,10 @@ Read this before starting any work, and update it when you finish one.
 | Guest ports | Per owner device: a guest with 25565 on the PC does not see or reach the laptop (decided 2026-12-04) |
 | Relay | Inside the coordinator on TLS 8443 (no third forwarded port); direct first, relay after 12 s (coordinator, 2026-12-04) |
 | Outside port check | TCP 8443 through a public service (ifconfig.co, configurable, can be turned off); UDP 41641 from evidence of Greg's own outside devices, since no public service can verify WireGuard's UDP port (Greg, 2026-12-06) |
+| Invite delivery | One text code to paste (`nexus1:…`) carrying the coordinator address, the certificate fingerprint and the token; no link (Greg, 2026-12-07) |
+| Invite expiry | An unused invite expires after 24 h, and it works once (Greg, 2026-12-07) |
+| Friend install | One `ArcadiaNexus.exe` that installs itself on first run with a single administrator prompt (service and `wintun.dll` included); unsigned, so SmartScreen warns (Greg, 2026-12-07) |
+| Guest app | A simple view: Greg's Minecraft server status and `100.64.0.1:25565` to copy, nothing else (Greg, 2026-12-07) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
