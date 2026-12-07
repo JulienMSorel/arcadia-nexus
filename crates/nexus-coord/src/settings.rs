@@ -442,7 +442,7 @@ mod tests {
             None
         );
         assert_eq!(
-            parse_duckdns(&format!("domains = [\"example\"]\ntoken = \"nope\"")).unwrap(),
+            parse_duckdns("domains = [\"example\"]\ntoken = \"nope\"").unwrap(),
             None
         );
     }

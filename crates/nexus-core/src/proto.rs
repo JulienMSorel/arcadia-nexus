@@ -547,7 +547,11 @@ pub mod server {
         let first = ip.segments()[0];
         let unique_local = first & 0xfe00 == 0xfc00;
         let link_local = first & 0xffc0 == 0xfe80;
-        !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || unique_local || link_local)
+        !(ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || unique_local
+            || link_local)
     }
 
     /// One peer of the running tunnel, as [`pick_evidence`] needs it.
@@ -665,7 +669,12 @@ pub mod server {
                 cand(2, "198.51.100.9:50000", false, Some(20)),
                 cand(3, "192.168.1.30:41641", true, Some(5)),
                 cand(4, "100.70.1.2:41641", true, Some(5)),
-                cand(5, "203.0.113.8:41641", true, Some(RECENT_HANDSHAKE_SECS + 1)),
+                cand(
+                    5,
+                    "203.0.113.8:41641",
+                    true,
+                    Some(RECENT_HANDSHAKE_SECS + 1),
+                ),
                 cand(6, "203.0.113.8:41641", true, None),
                 Candidate {
                     peer: DeviceId(7),

@@ -496,10 +496,7 @@ pub fn server_lines(t: &Texts, server: &ServerState, now: u64) -> Vec<String> {
     }
 
     let when = |at: Option<i64>| at.map(|at| since(t, at.max(0) as u64, now));
-    let ports: Vec<&PortCheck> = [&server.tcp, &server.udp]
-        .into_iter()
-        .flatten()
-        .collect();
+    let ports: Vec<&PortCheck> = [&server.tcp, &server.udp].into_iter().flatten().collect();
     if ports.is_empty() {
         // An older agent's file: only the counts.
         if let (Some(open), Some(total), Some(at)) =
