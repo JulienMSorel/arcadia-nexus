@@ -177,7 +177,8 @@ fn timeout_bounds_a_trickling_server() {
 
 #[test]
 fn malformed_json_and_wrong_packets() {
-    let cases: Vec<(Vec<u8>, fn(&PingError) -> bool)> = vec![
+    type Check = fn(&PingError) -> bool;
+    let cases: Vec<(Vec<u8>, Check)> = vec![
         (status_packet("not json"), |e| {
             matches!(e, PingError::Malformed(DecodeError::Json(_)))
         }),
