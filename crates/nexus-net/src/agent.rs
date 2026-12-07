@@ -160,6 +160,26 @@ pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[proto::Peer
     desired
 }
 
+/// The evidence that this device's UDP port answers from the internet, to
+/// report with the endpoint: a known peer with a live direct session from
+/// an outside address ([`proto::server::pick_evidence`]). The coordinator
+/// keeps it only from the device on its own host.
+pub fn outside_evidence(
+    known: &[KnownPeer],
+    status: &[PeerStatus],
+) -> Option<proto::server::DirectEvidence> {
+    let ids: HashMap<PublicKey, DeviceId> =
+        known.iter().map(|p| (p.public_key, p.device_id)).collect();
+    proto::server::pick_evidence(status.iter().filter_map(|s| {
+        Some(proto::server::Candidate {
+            peer: *ids.get(&s.public_key)?,
+            endpoint: s.endpoint,
+            direct: s.path == PathKind::Direct,
+            handshake_age_secs: s.last_handshake.map(|d| d.as_secs()),
+        })
+    }))
+}
+
 /// Copies each peer's current path from the engine's status (by key).
 pub fn with_paths(peers: &mut [KnownPeer], status: &[PeerStatus]) {
     let paths: HashMap<PublicKey, PathKind> =
@@ -289,6 +309,10 @@ pub enum AgentEvent {
     },
     /// The coordinator answers again after failures.
     CoordinatorBack,
+    /// The coordinator host's DuckDNS name, public IP and outside port
+    /// checks (owner devices, at every sync; older coordinators and
+    /// guests never send it).
+    Server(proto::server::ServerStatus),
 }
 
 /// The changes as events with peer names (from the new list, or the old
@@ -419,29 +443,42 @@ impl Agent {
         };
         let own_key = self.identity.private_key.public_key();
         let mut desired = desired_peers(&own_key, self.identity.virtual_ip, &answer.peers);
-        let output = {
+        let (output, evidence) = {
             let mut engine = lock(&self.engine);
             let changes = diff(&engine.announced_peers(), &desired.specs());
             events.extend(change_events(&changes, &self.known, &desired.peers));
             let output = engine.apply_changes(&changes);
-            with_paths(&mut desired.peers, &engine.status());
-            output
+            let status = engine.status();
+            with_paths(&mut desired.peers, &status);
+            (output, outside_evidence(&desired.peers, &status))
         };
         if desired.skipped > 0 {
             events.push(AgentEvent::PeersSkipped(desired.skipped));
         }
         self.known = desired.peers;
 
-        let result = self.report_endpoint(&mut events);
+        let result = self.report_endpoint(&mut events, evidence);
         if result.is_ok() {
             events.push(AgentEvent::PeersSynced(self.known.clone()));
+            // The status band of an owner's window; a failure here never
+            // fails the sync.
+            if answer.me.role == nexus_core::device::Role::Owner {
+                if let Ok(Some(server)) = self.client.server(&self.identity.secret) {
+                    events.push(AgentEvent::Server(server));
+                }
+            }
         }
         (output, events, result)
     }
 
-    /// Picks and reports this device's endpoint. Only coordinator errors
-    /// fail the sync; a missing endpoint is an event.
-    fn report_endpoint(&mut self, events: &mut Vec<AgentEvent>) -> Result<(), CoordError> {
+    /// Picks and reports this device's endpoint (with `evidence` of a
+    /// direct session from outside, if any). Only coordinator errors fail
+    /// the sync; a missing endpoint is an event.
+    fn report_endpoint(
+        &mut self,
+        events: &mut Vec<AgentEvent>,
+        evidence: Option<proto::server::DirectEvidence>,
+    ) -> Result<(), CoordError> {
         let choice = match &self.settings.advertised_endpoint {
             Some(text) => resolve_advertised(text),
             None => {
@@ -450,7 +487,8 @@ impl Agent {
             }
         };
         if let Ok(endpoint) = &choice {
-            self.client.set_endpoint(&self.identity.secret, *endpoint)?;
+            self.client
+                .set_endpoint(&self.identity.secret, *endpoint, evidence)?;
         }
         if self.last_endpoint.as_ref() != Some(&choice) {
             events.push(match &choice {
@@ -777,6 +815,38 @@ mod tests {
         assert_eq!(json["path"], "relay");
         let back: KnownPeer = serde_json::from_value(json).unwrap();
         assert_eq!(back.path, Some(PathKind::Relay));
+    }
+
+    #[test]
+    fn outside_evidence_from_the_engine_status() {
+        let peers = desired_peers(&key(1), ME, &[api(2, None), api(3, None), api(4, None)]).peers;
+        let status = |n: u8, endpoint: &str, ago: Option<u64>, path| PeerStatus {
+            public_key: key(n),
+            address: Ipv4Addr::new(100, 64, 0, n),
+            endpoint: Some(endpoint.parse().unwrap()),
+            last_handshake: ago.map(Duration::from_secs),
+            tx_bytes: 0,
+            rx_bytes: 0,
+            path,
+        };
+        // The laptop on a hotspot (direct, 20 s ago), the phone on the LAN,
+        // a third device through the relay: the laptop is the evidence.
+        let engine = [
+            status(2, "198.51.100.9:50000", Some(20), PathKind::Direct),
+            status(3, "192.168.1.30:41641", Some(5), PathKind::Direct),
+            status(4, "203.0.113.4:41641", Some(5), PathKind::Relay),
+        ];
+        let ev = outside_evidence(&peers, &engine).unwrap();
+        assert_eq!(ev.peer, DeviceId(2));
+        assert_eq!(ev.address, "198.51.100.9:50000".parse().unwrap());
+        assert_eq!(ev.handshake_age_secs, 20);
+        // No live direct session from outside: nothing to report.
+        assert_eq!(outside_evidence(&peers, &engine[1..]), None);
+        let stale = [status(2, "198.51.100.9:50000", Some(600), PathKind::Direct)];
+        assert_eq!(outside_evidence(&peers, &stale), None);
+        // A key the coordinator does not list is ignored.
+        let stranger = [status(9, "198.51.100.9:50000", Some(1), PathKind::Direct)];
+        assert_eq!(outside_evidence(&peers, &stranger), None);
     }
 
     #[test]

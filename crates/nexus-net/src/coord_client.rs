@@ -393,12 +393,37 @@ impl CoordClient {
         self.call_json::<_, ()>("GET", proto::path::PEERS, Some(secret), None)
     }
 
-    /// Reports where this device's WireGuard listens (`ip:port`).
-    pub fn set_endpoint(&self, secret: &Secret, endpoint: SocketAddr) -> Result<(), CoordError> {
-        let body = proto::EndpointRequest::new(endpoint);
+    /// Reports where this device's WireGuard listens (`ip:port`), with
+    /// the evidence of a direct session from outside, if any (see
+    /// [`proto::server`]).
+    pub fn set_endpoint(
+        &self,
+        secret: &Secret,
+        endpoint: SocketAddr,
+        evidence: Option<proto::server::DirectEvidence>,
+    ) -> Result<(), CoordError> {
+        let body = proto::EndpointRequest::new(endpoint).with_evidence(evidence);
         let json = serde_json::to_vec(&body).map_err(|e| CoordError::BadResponse(e.to_string()))?;
         self.call("PUT", proto::path::ENDPOINT, Some(secret), Some(&json))
             .map(|_| ())
+    }
+
+    /// The coordinator host's DuckDNS name, public IP and outside port
+    /// checks (`GET /v1/server`). `Ok(None)` when the coordinator does not
+    /// answer it: an older coordinator (`not_found`) or this device is a
+    /// guest (`forbidden`).
+    pub fn server(
+        &self,
+        secret: &Secret,
+    ) -> Result<Option<proto::server::ServerStatus>, CoordError> {
+        match self.call_json::<_, ()>("GET", proto::path::SERVER, Some(secret), None) {
+            Ok(status) => Ok(Some(status)),
+            Err(CoordError::Refused {
+                code: ErrorCode::NotFound | ErrorCode::Forbidden,
+                ..
+            }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// This device's address as the coordinator sees it.

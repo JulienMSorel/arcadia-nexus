@@ -310,7 +310,14 @@ fn devices_without_a_direct_path_talk_through_the_relay() {
         "Friend",
         &Role::guest([(pc.identity.device_id, [25565])]),
     );
-    guest.agent.step();
+    let (_, guest_events, _) = guest.agent.step();
+    // A guest never gets the server status (the coordinator answers 403).
+    assert!(
+        !guest_events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Server(_))),
+        "{guest_events:?}"
+    );
     let names: Vec<&str> = guest
         .agent
         .known_peers()
