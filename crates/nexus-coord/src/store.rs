@@ -80,6 +80,15 @@ pub const MIGRATIONS: &[&str] = &[
         WHERE i.role = 'guest' AND i.used = 0 AND o.role = 'owner' AND i.ports <> '';
     ALTER TABLE devices DROP COLUMN ports;
     ALTER TABLE invites DROP COLUMN ports;",
+    // 2 -> 3: what the DuckDNS updater and the outside port check last
+    // found (P1-06), one JSON record per key (`crate::outside`). Public
+    // data only: names, the public IP, port states and times; never the
+    // DuckDNS token.
+    "CREATE TABLE server_status (
+        key         TEXT PRIMARY KEY,
+        value       TEXT NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );",
 ];
 
 /// Schema version this build writes.
@@ -485,6 +494,47 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// A `server_status` record (see [`crate::outside`]), `None` when
+    /// missing or unreadable.
+    pub fn server_record<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StoreError> {
+        let text: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT value FROM server_status WHERE key = ?1",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()))
+    }
+
+    /// Writes a `server_status` record.
+    pub fn set_server_record<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(value)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        self.lock().execute(
+            "INSERT INTO server_status (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value,
+                                            updated_at = excluded.updated_at",
+            params![key, json, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Removes a `server_status` record.
+    pub fn clear_server_record(&self, key: &str) -> Result<(), StoreError> {
+        self.lock()
+            .execute("DELETE FROM server_status WHERE key = ?1", [key])?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -513,8 +563,21 @@ mod tests {
     #[test]
     fn new_database_is_at_current_version() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.version().unwrap(), 2);
+        assert_eq!(store.version().unwrap(), 3);
         assert_eq!(store.version().unwrap(), schema_version());
+    }
+
+    #[test]
+    fn server_records_are_written_replaced_and_cleared() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.server_record::<Vec<u32>>("k").unwrap(), None);
+        store.set_server_record("k", &vec![1u32]).unwrap();
+        store.set_server_record("k", &vec![2u32, 3]).unwrap();
+        assert_eq!(store.server_record::<Vec<u32>>("k").unwrap(), Some(vec![2, 3]));
+        // A record of another shape reads as missing.
+        assert_eq!(store.server_record::<String>("k").unwrap(), None);
+        store.clear_server_record("k").unwrap();
+        assert_eq!(store.server_record::<Vec<u32>>("k").unwrap(), None);
     }
 
     #[test]
@@ -663,7 +726,7 @@ mod tests {
         write_v1(&path, &secret, &invite);
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.version().unwrap(), 2);
+        assert_eq!(store.version().unwrap(), 3);
         let all = store.devices().unwrap();
         let names: Vec<_> = all.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["PC", "Friend", "Laptop"]);
