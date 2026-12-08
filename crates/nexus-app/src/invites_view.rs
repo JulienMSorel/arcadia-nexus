@@ -798,7 +798,7 @@ mod tests {
         assert_eq!(form.role(), Some(minecraft_on(PC)));
         assert_eq!(
             form.summary(&es()),
-            "Tu amigo solo verá ArcadiaPC y solo podrá entrar por el puerto 25565."
+            "La otra persona solo verá ArcadiaPC y solo podrá entrar por el puerto 25565."
         );
         assert_eq!(form.devices[0].chips[0].label(&es()), "Minecraft · 25565");
     }
@@ -893,7 +893,7 @@ mod tests {
         form.commit_draft(PC).unwrap();
         assert_eq!(
             form.summary(&es()),
-            "Tu amigo solo verá ArcadiaPC y solo podrá entrar por los puertos 25565 y 25575."
+            "La otra persona solo verá ArcadiaPC y solo podrá entrar por los puertos 25565 y 25575."
         );
         // Reset: back to a guest with Minecraft on this device; the devices
         // stay.
