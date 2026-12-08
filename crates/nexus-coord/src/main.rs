@@ -11,11 +11,12 @@ use nexus_coord::fetch::HttpFetch;
 use nexus_coord::i18n::{self, Texts};
 use nexus_coord::outside::{self, DuckDnsRecord, TcpRecord, UdpRecord};
 use nexus_coord::relay::RelayLog;
-use nexus_coord::settings::{self, DuckDns};
+use nexus_coord::settings::{self, AddressError, AddressSource, DuckDns};
 use nexus_coord::store::{Store, StoreError};
 use nexus_coord::updater::{self, Updater};
 use nexus_coord::{console, duckdns, server, tls};
-use nexus_core::device::Role;
+use nexus_core::device::{DeviceId, Role};
+use nexus_core::invite::InviteCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -56,6 +57,30 @@ fn main() -> ExitCode {
         Command::Devices { common } => {
             let t = texts(common.lang);
             run_devices(&t, common).map_err(|e| (t, e))
+        }
+        Command::Invites { common } => {
+            let t = texts(common.lang);
+            run_invites(&t, common).map_err(|e| (t, e))
+        }
+        Command::InviteRevoke { common, id } => {
+            let t = texts(common.lang);
+            run_invite_revoke(&t, common, *id).map_err(|e| (t, e))
+        }
+        Command::DeviceRemove { common, id } => {
+            let t = texts(common.lang);
+            run_device_remove(&t, common, *id).map_err(|e| (t, e))
+        }
+        Command::AddressShow { common } => {
+            let t = texts(common.lang);
+            run_address_show(&t, common).map_err(|e| (t, e))
+        }
+        Command::AddressSet { common, address } => {
+            let t = texts(common.lang);
+            run_address_set(&t, common, Some(address)).map_err(|e| (t, e))
+        }
+        Command::AddressClear { common } => {
+            let t = texts(common.lang);
+            run_address_set(&t, common, None).map_err(|e| (t, e))
         }
         Command::Fingerprint { common } => {
             let t = texts(common.lang);
@@ -134,13 +159,28 @@ fn open_tls(t: &Texts, dir: &Path) -> Result<tls::TlsMaterial, BoxError> {
     Ok(material)
 }
 
+/// The address invite codes carry, or why there is none (as the error
+/// text, with how to fix it).
+fn invite_address(t: &Texts, dir: &Path) -> Result<(String, AddressSource), BoxError> {
+    match settings::load_invite_address(dir, cli::DEFAULT_PORT)? {
+        Ok(found) => Ok(found),
+        Err(AddressError::NotSet) => Err(t.t("coord.address.not_set").into()),
+        Err(AddressError::Invalid(value)) => {
+            Err(t.tf("coord.address.invalid", &[("value", &value)]).into())
+        }
+    }
+}
+
 fn run_invite(t: &Texts, common: &Common, role: &Role) -> Result<(), BoxError> {
     let dir = data_dir(common);
-    open_tls(t, &dir)?;
+    let material = open_tls(t, &dir)?;
+    // Before the invite exists: no address, no code, no invite.
+    let (address, _) = invite_address(t, &dir)?;
     let store = Store::open(&dir.join(cli::DB_FILE))?;
     let devices = store.devices()?;
-    let token = match store.create_invite(role) {
-        Ok(token) => token,
+    let now = unix_now();
+    let created = match store.new_invite(role, now) {
+        Ok(created) => created,
         Err(StoreError::UnknownDevice(id)) => {
             return Err(t
                 .tf("coord.invite.unknown_device", &[("id", &id.to_string())])
@@ -160,6 +200,7 @@ fn run_invite(t: &Texts, common: &Common, role: &Role) -> Result<(), BoxError> {
         }
         Err(e) => return Err(e.into()),
     };
+    let code = InviteCode::new(&address, &material.fingerprint, &created.token)?.encode();
     println!();
     match role {
         Role::Owner => println!("{}", t.t("coord.invite.created_owner")),
@@ -170,8 +211,137 @@ fn run_invite(t: &Texts, common: &Common, role: &Role) -> Result<(), BoxError> {
             println!("{}", t.t("coord.invite.created_guest"));
         }
     }
-    // The token alone on its own line, easy to copy.
-    println!("{token}");
+    // The code alone on its own line, easy to copy.
+    println!();
+    println!("{code}");
+    println!();
+    println!(
+        "{}",
+        console::invite_expiry_line(t, created.expires_at, now)
+    );
+    println!(
+        "{}",
+        t.tf(
+            "coord.invite.details",
+            &[("id", &created.id.to_string()), ("address", &address)]
+        )
+    );
+    println!("{}", t.t("coord.invite.join_hint"));
+    Ok(())
+}
+
+fn run_invites(t: &Texts, common: &Common) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    println!(
+        "{}",
+        t.tf("coord.data_dir", &[("path", &dir.display().to_string())])
+    );
+    let store = Store::open(&dir.join(cli::DB_FILE))?;
+    let now = unix_now();
+    println!();
+    println!(
+        "{}",
+        console::invites_table(t, &store.invites(now)?, &store.devices()?, now)
+    );
+    Ok(())
+}
+
+fn run_invite_revoke(t: &Texts, common: &Common, id: u64) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    let store = Store::open(&dir.join(cli::DB_FILE))?;
+    let id_text = id.to_string();
+    match store.revoke_invite(id, unix_now()) {
+        Ok(()) => {
+            println!("{}", t.tf("coord.invites.revoked", &[("id", &id_text)]));
+            Ok(())
+        }
+        Err(StoreError::InviteNotFound(_)) => {
+            Err(t.tf("coord.invites.not_found", &[("id", &id_text)]).into())
+        }
+        Err(StoreError::InviteUsed) => Err(t
+            .tf("coord.invites.already_used", &[("id", &id_text)])
+            .into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn run_device_remove(t: &Texts, common: &Common, id: DeviceId) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    let store = Store::open(&dir.join(cli::DB_FILE))?;
+    let id_text = id.to_string();
+    match store.remove_device(id, None) {
+        Ok(device) => {
+            println!(
+                "{}",
+                t.tf(
+                    "coord.devices.removed",
+                    &[("name", &device.name), ("id", &id_text)]
+                )
+            );
+            println!("{}", t.t("coord.devices.removed_relay"));
+            Ok(())
+        }
+        Err(StoreError::DeviceNotFound(_)) => {
+            Err(t.tf("coord.devices.not_found", &[("id", &id_text)]).into())
+        }
+        Err(StoreError::LastOwner) => {
+            Err(t.tf("coord.devices.last_owner", &[("id", &id_text)]).into())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn run_address_show(t: &Texts, common: &Common) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    match settings::load_invite_address(&dir, cli::DEFAULT_PORT)? {
+        Ok((address, source)) => {
+            let key = match source {
+                AddressSource::Configured => "coord.address.current_set",
+                AddressSource::DuckDns => "coord.address.current_duckdns",
+            };
+            println!("{}", t.tf(key, &[("address", &address)]));
+            Ok(())
+        }
+        // Not set yet is a state, not a failure.
+        Err(AddressError::NotSet) => {
+            println!("{}", t.t("coord.address.not_set"));
+            Ok(())
+        }
+        Err(AddressError::Invalid(value)) => {
+            Err(t.tf("coord.address.invalid", &[("value", &value)]).into())
+        }
+    }
+}
+
+/// `address set` (`Some`) or `address clear` (`None`).
+fn run_address_set(t: &Texts, common: &Common, address: Option<&String>) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    let mut s = settings::load_settings(&dir)?.settings;
+    s.public_address = address.cloned().unwrap_or_default();
+    settings::save_settings(&dir, &s)?;
+    let file = dir.join(settings::SETTINGS_FILE).display().to_string();
+    match address {
+        Some(address) => {
+            let port = address.rsplit_once(':').map_or("", |(_, p)| p);
+            println!(
+                "{}",
+                t.tf(
+                    "coord.address.saved",
+                    &[("address", address), ("port", port), ("path", &file)]
+                )
+            );
+        }
+        None => {
+            println!("{}", t.tf("coord.address.cleared", &[("path", &file)]));
+            match settings::load_invite_address(&dir, cli::DEFAULT_PORT)? {
+                Ok((address, _)) => println!(
+                    "{}",
+                    t.tf("coord.address.current_duckdns", &[("address", &address)])
+                ),
+                Err(_) => println!("{}", t.t("coord.address.not_set")),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -401,6 +571,7 @@ fn run_serve(
         });
     }
 
+    let invite_dir = dir.clone();
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let handle = axum_server::Handle::new();
@@ -412,7 +583,8 @@ fn run_serve(
         });
         let log: RelayLog =
             Arc::new(move |event| println!("{}", console::relay_line(&log_texts, &event)));
-        server::serve_with_options(listener, store, &material, handle, log, ports)?.await
+        let address = server::InviteAddress::DataDir(invite_dir);
+        server::serve_with_options(listener, store, &material, handle, log, ports, address)?.await
     })?;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(())

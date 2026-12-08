@@ -62,18 +62,50 @@ name or token.
 
 ## 4. Invites and trust
 
-An invite code carries: the coordinator address, the fingerprint of its
-TLS certificate (self-signed, pinned, so no domain certificate is needed),
-a one-time token, the role (owner device or guest) and, for guests, the
-owner devices they may reach and the ports on each one (per device, so a
-guest with 25565 on the PC does not see the laptop). The new device creates its key pair locally; the
+An invite is **one line of text** to paste (no link; decision
+2026-12-07), made on the PC with `ArcadiaNexusCoord.exe invite` and used
+with `ArcadiaNexus.exe join --code <code>`. It works **once**, and only
+within **24 hours**; an owner can revoke it before that (`invites revoke
+<id>` or `DELETE /v1/invites/{id}`).
+
+The code carries only what the new device needs to find and trust the
+coordinator: its address (`host:port`), the SHA-256 fingerprint of its
+TLS certificate (self-signed, pinned, so no domain certificate is
+needed) and the one-time token. **The role is not in the code**: the
+coordinator stores it with the invite (owner device, or guest with the
+owner devices it may reach and the ports on each one, so a guest with
+25565 on the PC does not see the laptop), so a changed code cannot ask
+for more access. The new device creates its key pair locally; the
 private key never leaves it.
+
+**Format** (`nexus_core::invite`): `nexus1:` followed by base64url
+without padding (`A-Z a-z 0-9 - _`) of these bytes:
+
+| Bytes | Field |
+|-------|-------|
+| 1 | version, `1` |
+| 1 | host kind: `1` DNS name, `4` IPv4, `6` IPv6 |
+| 1 + n, 4 or 16 | the host: name length (1..=253) and the name in lowercase ASCII, or the address bytes |
+| 2 | port, big endian, not 0 |
+| 32 | certificate fingerprint (SHA-256) |
+| 32 | invite token |
+| 4 | CRC-32 (IEEE) of all the bytes before it, big endian |
+
+For `example.duckdns.org:8443` that is 92 bytes, a 130-character code.
+Reading is tolerant of what chat apps and copying do: spaces, line
+breaks and zero-width characters anywhere, quotes, backticks or `<>`
+around it, and `NEXUS1:` in capitals are all accepted. Every
+single-character change is caught by the checksum (one base64 character
+is at most 6 changed bits, which CRC-32 always detects), and the app
+says what is wrong: not a code, a newer version (`nexus2:`), cut off,
+extra characters, or damaged. The CRC only catches copying mistakes;
+the pinned fingerprint and the one-time token are the security.
 
 ## 5. Crates
 
 | Crate | Kind | Holds |
 |-------|------|-------|
-| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
+| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
 | `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
@@ -112,7 +144,11 @@ upgrades for the relay), `updater` (DuckDNS and port-check loop; one
 ArcadiaNexusCoord.exe serve [--port 8443 | --listen 0.0.0.0:8443] [--data-dir DIR] [--lang en|es]
 ArcadiaNexusCoord.exe invite --role owner
 ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565 [--device 3 --ports 8080,8081]
-ArcadiaNexusCoord.exe devices
+ArcadiaNexusCoord.exe invites [list]
+ArcadiaNexusCoord.exe invites revoke ID
+ArcadiaNexusCoord.exe devices [list]
+ArcadiaNexusCoord.exe devices remove ID
+ArcadiaNexusCoord.exe address [show] | set HOST:PORT | clear
 ArcadiaNexusCoord.exe fingerprint
 ArcadiaNexusCoord.exe status [--check] [--port 8443]
 ArcadiaNexusCoord.exe duckdns set --domain example --token 00000000-0000-0000-0000-000000000000
@@ -126,6 +162,34 @@ ArcadiaNexusCoord.exe duckdns clear | status
   `--device` without `--ports` is refused and nothing is written. A guest
   with 25565 on the PC neither sees nor reaches the laptop (decision
   2026-12-04).
+- **Invite codes** (P2-02, format in section 4). `invite` prints the
+  role, the code alone on its own line (`nexus1:...`), `Valid until
+  <YYYY-MM-DD HH:MM> UTC (in 24 h), and only once.`, the invite id and
+  the address the code sends devices to. The address is, in order:
+  `public_address` in `coordinator.toml` (`address set HOST:PORT`), else
+  the DuckDNS name with the API port (`tcp_port`, else the port `serve`
+  listens on; 8443 for the CLI). With neither, `invite` refuses and
+  explains how to set one (`address set example.duckdns.org:8443`);
+  nothing is written. The address is checked before the invite is
+  created, so a refusal never leaves an orphan invite. The fingerprint is
+  the coordinator's own certificate.
+- **Invites list** (`invites`): every pending invite plus those used,
+  expired or revoked in the last 7 days, with id, state (`pending`, with
+  the time left; `used` by which device; `expired`; `revoked`), role and
+  access. `invites revoke ID` stops an unused code (a used one cannot be
+  revoked: remove the device instead; revoking twice is fine).
+- **Removing a device** (`devices remove ID`): the device row goes,
+  with its endpoints and guest access (foreign keys cascade; an invite it
+  used keeps the history with no device). Its secret then gets
+  `unauthorized` (401), every peer drops it at its next sync (15 s), and
+  its relay connection closes: at once through the API, within about
+  30 s from the CLI (the relay refreshes its device list on the next
+  keepalive). The last owner device cannot be removed, nor (through the
+  API) the calling device itself.
+- **`address`** shows where codes point and why (`public_address` or
+  DuckDNS), `address set HOST:PORT` stores a normalised `public_address`
+  (lowercase name, IPv6 in brackets, port required), `address clear`
+  goes back to DuckDNS.
 
 - **Data folder**: `--data-dir`, else `%ProgramData%\Arcadia Nexus\Coordinator`,
   else `coordinator-data` next to the exe. Holds `coordinator.db`,
@@ -151,6 +215,11 @@ ArcadiaNexusCoord.exe duckdns clear | status
     JSON value, time) for the last DuckDNS result, TCP check and UDP
     evidence. Public data only (name, public IP, results, the device
     that connected); never the token.
+  - **Version 3 -> 4** (P2-02, automatic): `invites` gets `expires_at`
+    and `revoked_at` (null until revoked). Every existing invite gets
+    `expires_at = created_at + 86400` (24 h after it was made), so old
+    unused invites are expired at once and recent ones keep the rest of
+    their day; used invites stay used.
 - **API** (JSON, HTTP/1.1 over TLS; errors are `{"error": "<code>"}`;
   types in `nexus_core::proto`):
 
@@ -163,6 +232,10 @@ ArcadiaNexusCoord.exe duckdns clear | status
 | GET | `/v1/whoami` | bearer | - | `{device_id, address}` (TCP source as seen) |
 | GET | `/v1/server` | bearer, owner | - | `{duckdns_name, public_ip, duckdns: {result, checked}, tcp: {port, state, checked}, udp: {port, state, checked, via?}}` |
 | GET | `/v1/relay` | bearer | `Connection: Upgrade`, `Upgrade: arcadia-relay/1` | `101`, then relay frames (below) |
+| POST | `/v1/invites` | bearer, owner | `{role}` (as in register's answer) | `{id, code, expires_at}` |
+| GET | `/v1/invites` | bearer, owner | - | `{invites: [{id, role, state, created_at, expires_at, used_at?, used_by?, used_by_name?, revoked_at?}]}` |
+| DELETE | `/v1/invites/{id}` | bearer, owner | - | 204 |
+| DELETE | `/v1/devices/{id}` | bearer, owner | - | 204 (also closes its relay connection) |
 
   Bearer = `Authorization: Bearer <secret>` from register. `role` is
   `{"kind": "owner"}` or `{"kind": "guest", "access": [{"device": 1,
@@ -171,14 +244,23 @@ ArcadiaNexusCoord.exe duckdns clear | status
   guest sees only the owner devices it has ports on, never other guests.
   `reach` says what the caller may reach on that peer: `{"kind": "all"}`
   (caller is an owner) or `{"kind": "ports", "ports": [25565]}`.
-  `endpoint` is `null` until the peer reports one. Error codes:
+  `endpoint` is `null` until the peer reports one. Times are Unix
+  seconds; invite `state` is `pending`, `used`, `expired` or `revoked`
+  (used wins over revoked, revoked over expired; a client reads a state
+  it does not know as `unknown`). `code` is the `nexus1:` line of
+  section 4 and expires 24 h after the call; the list shows pending
+  invites and those that ended in the last 7 days. Error codes:
   `bad_json`, `invalid_invite`, `invalid_public_key`, `invalid_name`,
-  `invalid_endpoint` (400), `unauthorized` (401), `invite_unknown`,
-  `invite_used`, `forbidden` (403, a guest asking for `/v1/server`),
-  `not_found` (404), `public_key_taken` (409),
+  `invalid_endpoint`, `invalid_access` (400, a guest invite with no
+  ports, port 0, an unknown or guest device), `unauthorized` (401),
+  `invite_unknown`, `invite_used`, `invite_expired`, `invite_revoked`,
+  `forbidden` (403, a guest asking for `/v1/server` or any invite or
+  device call), `not_found` (404, also an unknown invite or device id),
+  `public_key_taken`, `last_owner`, `remove_self` (409),
   `upgrade_required` (426, `/v1/relay` without the upgrade headers),
-  `address_space_full` (503), `internal` (500); clients read codes they
-  do not know as `unknown`.
+  `address_space_full`, `no_public_address` (503, neither
+  `public_address` nor DuckDNS is set), `internal` (500); clients read
+  codes they do not know as `unknown`.
 - **Relay** (`/v1/relay`, types and codec in `nexus_core::proto::relay`):
   one long-lived connection per device on the same TLS port; after the
   `101` the stream carries frames `kind (u8) | length (u16, big endian) |
@@ -222,7 +304,8 @@ ArcadiaNexusCoord.exe duckdns clear | status
   hosts (the tests' fake services). Errors name the host, never the URL
   (it holds the token).
 - **Outside checks**. `coordinator.toml` (data folder, created by
-  `serve` with `defaults_version` 1, upgraded in place):
+  `serve` with `defaults_version` 2, upgraded in place; version 2 adds
+  `public_address`, empty = use the DuckDNS name, see "Invite codes"):
   `port_check_enabled` (true), `port_check_url`
   (`https://ifconfig.co/port/{port}`; `{port}` and `{ip}` are filled in),
   `port_check_interval_mins` (30), `duckdns_update_url`,
@@ -279,8 +362,18 @@ ArcadiaNexusCoord.exe duckdns clear | status
   step over the real `HttpFetch`; UDP evidence from the PC accepted and
   ignored (guest, LAN, CGNAT, too old, older agent); `duckdns
   set/status/clear` and `status` as the real binary, checking the token
-  never appears in full. Unit tests cover the parsers, the schedule and
-  backoff, settings upgrade and the evidence rule.
+  never appears in full. `tests/invites.rs` (P2-02, real HTTPS server):
+  an owner device invites a guest who joins with the code alone;
+  expired, revoked and reused codes each get their own error; bad invite
+  requests; a guest gets 403 on every management call; a removed guest
+  disappears from the peer lists, its secret gets 401 and its relay
+  connection closes; nobody removes itself and the last owner stays;
+  codes carry `public_address` or none is made; a version 3 database
+  gives its invites 24 h from when they were made. `tests/api.rs` also
+  runs `invite`, `invites`, `invites revoke`, `devices remove` and
+  `address set/clear` as the real binary. Unit tests cover the parsers,
+  the schedule and backoff, settings upgrade, the evidence rule, invite
+  expiry and revocation in the store, and the invites table.
 
 ### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
 
@@ -289,16 +382,27 @@ in "`nexus-app` window, tray icon and service") joins the network
 and runs the agent from `nexus-net`:
 
 ```
-ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
+ArcadiaNexus.exe join --code nexus1:... [--coordinator HOST:8443]
                       [--name NAME] [--advertise HOST:PORT] [--port 41641]
                       [--data-dir DIR] [--lang en|es]
+ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN [...same options]
 ArcadiaNexus.exe run    [--data-dir DIR] [--lang en|es]   # admin, wintun.dll next to the exe
 ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
 ```
 
 - **join** generates the device key pair locally, redeems the invite
-  (`/v1/register`) and writes the data folder. `--name` defaults to the
+  (`/v1/register`) and writes the data folder. `--code` is the one-line
+  invite code (section 4); the older form gives its three parts one by
+  one and still works. With `--code`, `--coordinator` only overrides the
+  address (the PC that runs the coordinator joins through
+  `127.0.0.1:8443`), and `--fingerprint`/`--invite` are refused. A bad
+  code is explained (not a code, newer version, cut off, extra
+  characters, damaged) and never echoed. `--name` defaults to the
   computer name. `--advertise` sets `advertised_endpoint` (see below).
+  Client calls for the owner-only invite API are in
+  `nexus_net::coord_client` (`create_invite`, `invites`,
+  `revoke_invite`, `remove_device`, `CoordClient::for_code`); the window
+  does not use them yet.
 - **run** creates the `ArcadiaNexus` adapter with the device's virtual
   IP, opens UDP `wireguard_port`, starts with the peers of the last run
   (`peers.json`) and then, every `sync_interval_secs` (15 s): fetches
@@ -680,8 +784,8 @@ through the relay: section 6.3.
 
 Placeholders: `<public>` is the PC's public IPv4 or its DuckDNS name
 (written `example.duckdns.org` here); `<fp>` is the coordinator
-fingerprint; `<token1>`/`<token2>` are invite tokens. Never paste the real
-values into the repo, an issue or a PR.
+fingerprint; `<code1>`/`<code2>` are invite codes (`nexus1:...`). Never
+paste the real values into the repo, an issue or a PR.
 
 1. **Build and deploy** on the PC (normal terminal):
    `D:\Development\Arcadia Nexus\Build-Nexus.cmd -Ref claude/P1-04-agent-loop`.
@@ -705,21 +809,23 @@ values into the repo, an issue or a PR.
    On the laptop, the UDP and ping rules (the last two lines).
 5. **Coordinator** (PC). Terminal 1, as administrator, in
    `D:\Development\Arcadia Nexus`: `.\ArcadiaNexusCoord.exe serve` (leave it
-   running). Terminal 2, as administrator, same folder:
+   running). Terminal 2, as administrator, same folder (skip `address
+   set` when the DuckDNS name is set, section 6.5):
    ```
-   .\ArcadiaNexusCoord.exe fingerprint
+   .\ArcadiaNexusCoord.exe address set <public>:8443
    .\ArcadiaNexusCoord.exe invite --role owner
    .\ArcadiaNexusCoord.exe invite --role owner
    ```
-   Note `<fp>` and the two tokens (`<token1>` for the PC, `<token2>` for the
-   laptop).
+   Each `invite` prints one `nexus1:...` line: `<code1>` for the PC,
+   `<code2>` for the laptop. Each works once, within 24 hours.
 6. **PC agent**, terminal 2 (administrator):
    ```
-   .\ArcadiaNexus.exe join --coordinator 127.0.0.1:8443 --fingerprint <fp> --invite <token1> --name PC --advertise <public>:41641
+   .\ArcadiaNexus.exe join --code <code1> --coordinator 127.0.0.1:8443 --name PC --advertise <public>:41641
    .\ArcadiaNexus.exe run
    ```
    The PC talks to its own coordinator on `127.0.0.1` (many routers do not
-   loop the public address back), so the coordinator sees it as
+   loop the public address back; `--coordinator` overrides the address in
+   the code), so the coordinator sees it as
    `127.0.0.1` and `--advertise` tells the others where to reach it.
    Expect `Done: this device is "PC" with virtual IP 100.64.0.1.` (the
    first device gets `.1`), then `Adapter ArcadiaNexus is up with
@@ -729,7 +835,7 @@ values into the repo, an issue or a PR.
    off from the home network). Terminal as administrator, in its
    `D:\Development\Arcadia Nexus`:
    ```
-   .\ArcadiaNexus.exe join --coordinator <public>:8443 --fingerprint <fp> --invite <token2> --name Laptop
+   .\ArcadiaNexus.exe join --code <code2> --name Laptop
    .\ArcadiaNexus.exe run
    ```
    Expect virtual IP `100.64.0.2`, `Peer PC (100.64.0.1) added, reached at
@@ -761,7 +867,9 @@ If it does not work:
 |---------|-------|
 | Laptop `join`: `cannot connect to <public>:8443` | coordinator running? TCP 8443 forward and firewall rule on the PC; is `<public>` the current public IP (DuckDNS updated)? Some ISPs put the home line behind carrier NAT too: then port forwarding cannot work, and neither can the relay (it runs on the same TCP 8443); only a coordinator on a VPS would help. |
 | `the coordinator's certificate does not match the fingerprint` | copy `<fp>` again from `ArcadiaNexusCoord.exe fingerprint` (colons and case do not matter) |
-| `this invite was already used` | one token per device; make a new one with `invite --role owner` |
+| `this invite was already used` / `this invite expired` | one code per device, used within 24 h; make a new one with `invite --role owner` |
+| `invite` says no address is set | `address set <public>:8443` or set the DuckDNS name (6.5) |
+| `The invite code is cut off` / `was changed while copying` | copy the whole `nexus1:...` line again (one line; spaces and line breaks inside are fine) |
 | PC: `The coordinator sees this device as 127.0.0.1 ...` | the PC joined without `--advertise`: set `advertised_endpoint = "<public>:41641"` in `%ProgramData%\Arcadia Nexus\Agent\config.toml` and restart `run` |
 | Laptop stays `waiting for handshake` | UDP 41641 forward and the PC's UDP firewall rule; the PC's `run` is up; the endpoint the laptop shows for PC is the public IP |
 | Tunnel up, ping times out | ping firewall rule on the pinged device; `Get-NetIPAddress -InterfaceAlias ArcadiaNexus` |
@@ -785,7 +893,7 @@ encrypted). Do section 6.2 first: same placeholders, same PC setup.
    serve`; expect `Listening on 0.0.0.0:8443 (HTTPS API and relay).`
    Terminal 2 (admin): `.\ArcadiaNexus.exe run` (the PC joined in 6.2).
    For the second device: `.\ArcadiaNexusCoord.exe invite --role owner`
-   and note `<token3>`.
+   and note `<code3>`.
 3. **Networks**: the laptop on phone hotspot A, the second device on a
    different network: phone hotspot B or a friend's Wi-Fi. Both off the
    home Wi-Fi. (On the same hotspot they may find each other directly.)
@@ -793,7 +901,7 @@ encrypted). Do section 6.2 first: same placeholders, same PC setup.
    ping lines of 6.2 step 4.
 5. **Second device** (admin terminal, in its folder):
    ```
-   .\ArcadiaNexus.exe join --coordinator <public>:8443 --fingerprint <fp> --invite <token3> --name Second
+   .\ArcadiaNexus.exe join --code <code3> --name Second
    .\ArcadiaNexus.exe run
    ```
    Expect virtual IP `100.64.0.3` (or the next free one) and `Tunnel to

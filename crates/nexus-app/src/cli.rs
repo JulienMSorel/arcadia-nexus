@@ -3,9 +3,21 @@
 //! ```text
 //! ArcadiaNexus.exe [window] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe service install|uninstall|start|stop [--data-dir DIR] [--lang en|es]
-//! ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
+//! ArcadiaNexus.exe join --code nexus1:... [--coordinator HOST:8443]
 //!                       [--name NAME] [--advertise HOST:PORT] [--port 41641]
 //!                       [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexus.exe join --coordinator HOST:8443 --fingerprint SHA256 --invite TOKEN
+//!                       [...same options]
+//! ```
+//!
+//! `--code` is the one line `ArcadiaNexusCoord.exe invite` prints
+//! ([`nexus_core::invite`]); it carries the same three values as the older
+//! `--coordinator/--fingerprint/--invite` form, which still works. With
+//! `--code`, `--coordinator` only overrides the address (the PC that runs
+//! the coordinator joins through `127.0.0.1:8443`); `--fingerprint` and
+//! `--invite` are refused.
+//!
+//! ```text
 //! ArcadiaNexus.exe run    [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexus.exe help | version
@@ -13,6 +25,7 @@
 
 use std::path::{Path, PathBuf};
 
+use nexus_core::invite::{InviteCode, InviteCodeError};
 use nexus_net::coord_client::{normalize_fingerprint, split_host_port};
 
 use crate::i18n::Lang;
@@ -154,6 +167,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         other => return Err(err("agent.cli.unknown_command", other)),
     }
     let join_flags = [
+        "--code",
         "--coordinator",
         "--fingerprint",
         "--invite",
@@ -215,7 +229,30 @@ fn parse_join(common: Common, values: &[(&str, String)]) -> Result<Command, CliE
     };
     let need = |flag: &'static str| get(flag).ok_or_else(|| err("agent.cli.missing_flag", flag));
 
-    let coordinator = need("--coordinator")?;
+    // With `--code`, `--coordinator` may still override the address (the
+    // PC that runs the coordinator joins through 127.0.0.1:8443); the
+    // fingerprint and the token come only from the code.
+    let secrets_given = get("--fingerprint").is_some() || get("--invite").is_some();
+    let (coordinator, fingerprint, invite) = match get("--code") {
+        Some(_) if secrets_given => return Err(err("agent.cli.code_or_parts", "")),
+        Some(code) => {
+            let code = InviteCode::parse(&code).map_err(code_error)?;
+            (
+                get("--coordinator").unwrap_or_else(|| code.coordinator()),
+                code.fingerprint_text(),
+                code.token_text(),
+            )
+        }
+        None if !secrets_given && get("--coordinator").is_none() => {
+            return Err(err("agent.cli.missing_flag", "--code"))
+        }
+        None => (
+            need("--coordinator")?,
+            need("--fingerprint")?,
+            need("--invite")?,
+        ),
+    };
+
     let (host, port) = split_host_port(&coordinator)
         .ok_or_else(|| err("agent.cli.bad_coordinator", &coordinator))?;
     let coordinator = if host.contains(':') {
@@ -223,10 +260,8 @@ fn parse_join(common: Common, values: &[(&str, String)]) -> Result<Command, CliE
     } else {
         format!("{host}:{port}")
     };
-    let fingerprint = need("--fingerprint")?;
     let fingerprint = normalize_fingerprint(&fingerprint)
         .ok_or_else(|| err("agent.cli.bad_fingerprint", &fingerprint))?;
-    let invite = need("--invite")?;
     if invite.is_empty() || invite.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(err("agent.cli.bad_invite", ""));
     }
@@ -260,6 +295,23 @@ fn parse_join(common: Common, values: &[(&str, String)]) -> Result<Command, CliE
         advertise,
         port,
     }))
+}
+
+/// Why a pasted `--code` is unusable. The value stays empty: the code is a
+/// one-time secret and is never echoed.
+fn code_error(e: InviteCodeError) -> CliError {
+    let key = match e {
+        InviteCodeError::Empty | InviteCodeError::NotACode => "agent.cli.code_not_a_code",
+        InviteCodeError::UnsupportedVersion(_) => "agent.cli.code_version",
+        InviteCodeError::TooShort => "agent.cli.code_short",
+        InviteCodeError::TooLong => "agent.cli.code_long",
+        InviteCodeError::BadCharacter
+        | InviteCodeError::Damaged
+        | InviteCodeError::BadAddress
+        | InviteCodeError::BadFingerprint
+        | InviteCodeError::BadToken => "agent.cli.code_damaged",
+    };
+    err(key, "")
 }
 
 /// A device name the coordinator accepts: 1 to 64 characters after
@@ -514,6 +566,121 @@ mod tests {
         };
         assert_eq!(j.coordinator, "[2001:db8::1]:8443");
         assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+    }
+
+    /// The code `ArcadiaNexusCoord.exe invite` would print for these values.
+    fn code() -> String {
+        InviteCode::new("Example.DuckDNS.org:8443", FP, TOKEN)
+            .unwrap()
+            .encode()
+    }
+
+    #[test]
+    fn join_with_a_code() {
+        let code = code();
+        assert!(code.starts_with("nexus1:"));
+        let Ok(Command::Join(j)) = parse(&args(&format!(
+            "join --code {code} --name Laptop --port 51820"
+        ))) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "example.duckdns.org:8443");
+        assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+        assert_eq!(j.invite, TOKEN);
+        assert_eq!(j.name.as_deref(), Some("Laptop"));
+        assert_eq!(j.port, Some(51820));
+        let shown = format!("{j:?}");
+        assert!(!shown.contains(TOKEN) && !shown.contains(&code), "{shown}");
+
+        // `--code=...`, quotes and spaces around it from a chat message.
+        let inline = parse(&[
+            "join".to_string(),
+            format!("--code=\u{201c} {code} \u{201d}"),
+        ]);
+        assert_eq!(inline, parse(&args(&format!("join --code {code}"))));
+        let Ok(Command::Join(j)) = inline else {
+            panic!("not a join");
+        };
+        assert_eq!(j.invite, TOKEN);
+
+        // An IPv6 coordinator comes out in brackets, as the old form gives it.
+        let v6 = InviteCode::new("[2001:db8::1]:8443", FP, TOKEN)
+            .unwrap()
+            .encode();
+        let Ok(Command::Join(j)) = parse(&args(&format!("join --code {v6}"))) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "[2001:db8::1]:8443");
+    }
+
+    #[test]
+    fn join_refuses_bad_codes_without_echoing_them() {
+        let code = code();
+        let bad = |text: &str| parse(&["join".into(), "--code".into(), text.into()]);
+        let refused = |text: &str, key: &'static str| {
+            assert_eq!(bad(text), Err(err(key, "")), "{text}");
+        };
+        refused("", "agent.cli.code_not_a_code");
+        refused(TOKEN, "agent.cli.code_not_a_code");
+        refused("https://example.duckdns.org", "agent.cli.code_not_a_code");
+        refused(
+            &code.replace("nexus1:", "nexus2:"),
+            "agent.cli.code_version",
+        );
+        refused(&code[..code.len() - 10], "agent.cli.code_short");
+        refused(&format!("{code}AAAA"), "agent.cli.code_long");
+        let last = code.chars().last().unwrap();
+        let other = if last == 'A' { 'B' } else { 'A' };
+        refused(
+            &format!("{}{other}", &code[..code.len() - 1]),
+            "agent.cli.code_damaged",
+        );
+        refused(&format!("{code}!"), "agent.cli.code_damaged");
+        assert_eq!(
+            parse(&args("join --code")),
+            Err(err("agent.cli.missing_value", "--code"))
+        );
+    }
+
+    #[test]
+    fn join_takes_a_code_or_the_three_parts() {
+        let code = code();
+        for part in [&format!("--fingerprint {FP}"), &format!("--invite {TOKEN}")] {
+            assert_eq!(
+                parse(&args(&format!("join --code {code} {part}"))),
+                Err(err("agent.cli.code_or_parts", "")),
+                "{part}"
+            );
+        }
+        // Only the address may be overridden: the PC with the coordinator
+        // joins through 127.0.0.1.
+        let Ok(Command::Join(j)) = parse(&args(&format!(
+            "join --code {code} --coordinator 127.0.0.1:8443 --advertise example.duckdns.org:41641"
+        ))) else {
+            panic!("not a join");
+        };
+        assert_eq!(j.coordinator, "127.0.0.1:8443");
+        assert_eq!(j.fingerprint, vec!["AB"; 32].join(":"));
+        assert_eq!(j.invite, TOKEN);
+        assert_eq!(
+            parse(&args(&format!("join --code {code} --coordinator nope"))),
+            Err(err("agent.cli.bad_coordinator", "nope"))
+        );
+        assert_eq!(
+            parse(&args("join --name Laptop")),
+            Err(err("agent.cli.missing_flag", "--code"))
+        );
+        assert_eq!(
+            parse(&args("join")),
+            Err(err("agent.cli.missing_flag", "--code"))
+        );
+        // `--code` is a join option only.
+        assert_eq!(
+            parse(&args(&format!("status --code {code}")))
+                .unwrap_err()
+                .key,
+            "agent.cli.unknown_flag"
+        );
     }
 
     #[test]

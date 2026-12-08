@@ -28,8 +28,9 @@ use crate::{duckdns, portcheck};
 pub const SETTINGS_FILE: &str = "coordinator.toml";
 /// DuckDNS file name in the data folder (holds the token).
 pub const DUCKDNS_FILE: &str = "duckdns.toml";
-/// `defaults_version` of `coordinator.toml` this build writes.
-pub const SETTINGS_VERSION: u32 = 1;
+/// `defaults_version` of `coordinator.toml` this build writes. 2 added
+/// `public_address` (P2-02).
+pub const SETTINGS_VERSION: u32 = 2;
 /// `defaults_version` of `duckdns.toml` this build writes.
 pub const DUCKDNS_VERSION: u32 = 1;
 
@@ -52,6 +53,9 @@ pub struct Settings {
     pub tcp_port: u16,
     /// UDP WireGuard port shown in the status (the PC's agent port).
     pub udp_port: u16,
+    /// `host:port` that invite codes carry, as devices outside reach the
+    /// API. Empty = the DuckDNS name and the API port ([`invite_address`]).
+    pub public_address: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -67,9 +71,57 @@ impl Default for Settings {
             port_check_interval_mins: 30,
             tcp_port: 0,
             udp_port: nexus_core::config::DEFAULT_WIREGUARD_PORT,
+            public_address: String::new(),
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// Where the address in invite codes comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressSource {
+    /// `public_address` in `coordinator.toml` (`address set`).
+    Configured,
+    /// The DuckDNS name and the API port.
+    DuckDns,
+}
+
+/// Why there is no address for invite codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressError {
+    /// Neither `public_address` nor DuckDNS is set.
+    NotSet,
+    /// `public_address` is not a `host:port` address (the value).
+    Invalid(String),
+}
+
+/// The `host:port` invite codes carry: `public_address` when set, else
+/// the DuckDNS name (`example.duckdns.org`) with `api_port` (the API port
+/// as seen from outside), else [`AddressError::NotSet`].
+pub fn invite_address(
+    public_address: &str,
+    duckdns_name: Option<&str>,
+    api_port: u16,
+) -> Result<(String, AddressSource), AddressError> {
+    let configured = public_address.trim();
+    if !configured.is_empty() {
+        return normalize_address(configured)
+            .map(|a| (a, AddressSource::Configured))
+            .ok_or_else(|| AddressError::Invalid(configured.to_string()));
+    }
+    match duckdns_name {
+        Some(name) => normalize_address(&format!("{name}:{api_port}"))
+            .map(|a| (a, AddressSource::DuckDns))
+            .ok_or_else(|| AddressError::Invalid(name.to_string())),
+        None => Err(AddressError::NotSet),
+    }
+}
+
+/// A coordinator address as invite codes write it (`host:port`, names in
+/// lowercase, IPv6 in brackets); `None` if it is not one.
+pub fn normalize_address(text: &str) -> Option<String> {
+    let (host, port) = nexus_core::invite::parse_address(text)?;
+    Some(format!("{host}:{port}"))
 }
 
 impl Settings {
@@ -168,6 +220,7 @@ pub fn parse_settings(text: Option<&str>) -> Result<LoadedSettings, String> {
             .unwrap_or(d.port_check_interval_mins),
         tcp_port: take(&mut t, "tcp_port", r).unwrap_or(d.tcp_port),
         udp_port: take(&mut t, "udp_port", r).unwrap_or(d.udp_port),
+        public_address: take(&mut t, "public_address", r).unwrap_or(d.public_address),
         extra: BTreeMap::new(),
     };
     settings.extra = t.into_iter().collect();
@@ -286,6 +339,30 @@ pub fn load_and_upgrade_settings(dir: &Path) -> Result<LoadedSettings, SettingsE
             .map_err(|error| SettingsError::Io { file, error })?;
     }
     Ok(loaded)
+}
+
+/// Writes `coordinator.toml` (for `address set`/`clear`).
+pub fn save_settings(dir: &Path, settings: &Settings) -> Result<(), SettingsError> {
+    let file = dir.join(SETTINGS_FILE);
+    write_atomic(&file, settings_to_toml(settings).as_bytes(), false)
+        .map(|_| ())
+        .map_err(|error| SettingsError::Io { file, error })
+}
+
+/// The address invite codes carry for the coordinator in `dir`, from
+/// `coordinator.toml` and `duckdns.toml` as they are now; `api_port` is
+/// the port `serve` listens on (`tcp_port` overrides it).
+pub fn load_invite_address(
+    dir: &Path,
+    api_port: u16,
+) -> Result<Result<(String, AddressSource), AddressError>, SettingsError> {
+    let settings = load_settings(dir)?.settings;
+    let duckdns = load_duckdns(dir)?.map(|d| d.name());
+    Ok(invite_address(
+        &settings.public_address,
+        duckdns.as_deref(),
+        settings.tcp_port_for(api_port),
+    ))
 }
 
 /// Loads `duckdns.toml` from `dir`: `Ok(None)` when there is no file.
@@ -470,6 +547,87 @@ mod tests {
             load_duckdns(dir.path()),
             Err(SettingsError::BadDuckDns { .. })
         ));
+    }
+
+    #[test]
+    fn version_1_settings_gain_an_empty_public_address() {
+        let v1 = "defaults_version = 1\ntcp_port = 9443\n";
+        let l = parse_settings(Some(v1)).unwrap();
+        assert!(l.needs_save, "written back with the new key");
+        assert_eq!(l.settings.defaults_version, 2);
+        assert_eq!(l.settings.public_address, "");
+        assert_eq!(l.settings.tcp_port, 9443);
+        let text = settings_to_toml(&l.settings);
+        assert!(text.contains("public_address = \"\""), "{text}");
+        let set = parse_settings(Some(&text.replace(
+            "public_address = \"\"",
+            "public_address = \"example.duckdns.org:443\"",
+        )))
+        .unwrap();
+        assert!(!set.needs_save);
+        assert_eq!(set.settings.public_address, "example.duckdns.org:443");
+    }
+
+    #[test]
+    fn invite_address_prefers_the_configured_one_then_duckdns() {
+        assert_eq!(
+            invite_address(" Example.DuckDNS.org:443 ", Some("other.duckdns.org"), 8443),
+            Ok(("example.duckdns.org:443".into(), AddressSource::Configured))
+        );
+        assert_eq!(
+            invite_address("", Some("example.duckdns.org"), 8443),
+            Ok(("example.duckdns.org:8443".into(), AddressSource::DuckDns))
+        );
+        assert_eq!(
+            invite_address("203.0.113.5:8443", None, 8443),
+            Ok(("203.0.113.5:8443".into(), AddressSource::Configured))
+        );
+        assert_eq!(
+            invite_address("[2001:DB8::1]:8443", None, 8443).unwrap().0,
+            "[2001:db8::1]:8443"
+        );
+        assert_eq!(invite_address("", None, 8443), Err(AddressError::NotSet));
+        assert_eq!(
+            invite_address("example.duckdns.org", None, 8443),
+            Err(AddressError::Invalid("example.duckdns.org".into()))
+        );
+        assert_eq!(normalize_address("https://example.org:8443"), None);
+    }
+
+    #[test]
+    fn invite_address_from_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_invite_address(dir.path(), 8443).unwrap(),
+            Err(AddressError::NotSet)
+        );
+        let d = DuckDns {
+            domains: vec!["example".into()],
+            token: TOKEN.into(),
+        };
+        save_duckdns(dir.path(), &d).unwrap();
+        assert_eq!(
+            load_invite_address(dir.path(), 9000).unwrap().unwrap().0,
+            "example.duckdns.org:9000"
+        );
+        let s = Settings {
+            tcp_port: 443,
+            ..Settings::default()
+        };
+        save_settings(dir.path(), &s).unwrap();
+        assert_eq!(
+            load_invite_address(dir.path(), 9000).unwrap().unwrap().0,
+            "example.duckdns.org:443"
+        );
+        let s = Settings {
+            public_address: "203.0.113.5:8443".into(),
+            ..s
+        };
+        save_settings(dir.path(), &s).unwrap();
+        assert_eq!(
+            load_invite_address(dir.path(), 9000).unwrap(),
+            Ok(("203.0.113.5:8443".into(), AddressSource::Configured))
+        );
     }
 
     #[test]

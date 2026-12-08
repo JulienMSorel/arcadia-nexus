@@ -5,25 +5,31 @@
 //! [`crate::relay`]. This file only wires them.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, FromRequestParts, Request, State};
+use axum::extract::rejection::{JsonRejection, PathRejection};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRef, FromRequestParts, Path, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use axum_server::tls_rustls::{RustlsAcceptor, RustlsConfig};
 use axum_server::Handle;
 use hyper_util::rt::TokioIo;
+use nexus_core::device::DeviceId;
+use nexus_core::invite::InviteCode;
 use nexus_core::proto::{self, DeviceRecord, ErrorCode};
 
 use crate::api;
 use crate::outside::{self, DuckDnsRecord, TcpRecord, UdpRecord, KEY_DUCKDNS, KEY_TCP, KEY_UDP};
 use crate::relay::{self, RelayHub, RelayLog};
+use crate::settings;
 use crate::store::{Store, StoreError};
 use crate::tls::{self, TlsMaterial};
 use crate::token;
@@ -52,13 +58,47 @@ impl OutsidePorts {
     }
 }
 
-/// What every handler can reach: the store, the relay connections and the
-/// ports shown in `/v1/server`.
+/// Where `POST /v1/invites` takes the coordinator address that the codes
+/// carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteAddress {
+    /// `public_address` in `coordinator.toml`, else the DuckDNS name and
+    /// the API port, read from this data folder at each call (so
+    /// `address set` needs no restart). What `serve` uses.
+    DataDir(PathBuf),
+    /// Always this `host:port`.
+    Fixed(String),
+    /// Unknown: creating an invite answers `no_public_address`.
+    Unknown,
+}
+
+impl InviteAddress {
+    /// The listener's own address, unless it listens on every interface
+    /// (then nobody knows which one devices reach).
+    pub fn for_listener(listener: &std::net::TcpListener) -> Self {
+        match listener.local_addr() {
+            Ok(addr) if !addr.ip().is_unspecified() => InviteAddress::Fixed(addr.to_string()),
+            _ => InviteAddress::Unknown,
+        }
+    }
+}
+
+/// What the invite API needs besides the store.
+#[derive(Debug, Clone)]
+pub struct InviteSettings {
+    /// SHA-256 of the coordinator's certificate, `AB:CD:...`.
+    pub fingerprint: String,
+    pub address: InviteAddress,
+}
+
+/// What every handler can reach: the store, the relay connections, the
+/// ports shown in `/v1/server` and what invite codes carry.
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
     relay: Arc<RelayHub>,
     ports: OutsidePorts,
+    invites: Arc<InviteSettings>,
 }
 
 impl FromRef<AppState> for Arc<Store> {
@@ -201,9 +241,7 @@ async fn server_status(
     State(state): State<AppState>,
     Caller(me): Caller,
 ) -> Result<Json<proto::server::ServerStatus>, ApiError> {
-    if me.role != nexus_core::device::Role::Owner {
-        return Err(ApiError(ErrorCode::Forbidden));
-    }
+    owner_only(&me)?;
     let ports = state.ports;
     let status = db(&state.store, move |s| {
         let duck = s.server_record::<DuckDnsRecord>(KEY_DUCKDNS)?;
@@ -226,6 +264,96 @@ fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Owner devices only: a guest gets `forbidden` (403).
+fn owner_only(me: &DeviceRecord) -> Result<(), ApiError> {
+    if me.role.is_owner() {
+        Ok(())
+    } else {
+        Err(ApiError(ErrorCode::Forbidden))
+    }
+}
+
+/// The address invite codes carry right now, or `no_public_address`.
+async fn invite_address(state: &AppState) -> Result<String, ApiError> {
+    let missing = ApiError(ErrorCode::NoPublicAddress);
+    match &state.invites.address {
+        InviteAddress::Fixed(address) => settings::normalize_address(address).ok_or(missing),
+        InviteAddress::Unknown => Err(missing),
+        InviteAddress::DataDir(dir) => {
+            let (dir, port) = (dir.clone(), state.ports.tcp);
+            let found =
+                tokio::task::spawn_blocking(move || settings::load_invite_address(&dir, port))
+                    .await;
+            match found {
+                Ok(Ok(Ok((address, _)))) => Ok(address),
+                _ => Err(missing),
+            }
+        }
+    }
+}
+
+/// `POST /v1/invites` (owners): a one-time invite, valid 24 h, as a code.
+async fn create_invite(
+    State(state): State<AppState>,
+    Caller(me): Caller,
+    body: Result<Json<proto::CreateInviteRequest>, JsonRejection>,
+) -> Result<Json<proto::CreateInviteResponse>, ApiError> {
+    owner_only(&me)?;
+    let Json(req) = body.map_err(|_| ApiError(ErrorCode::BadJson))?;
+    api::check_invite_role(&req.role)?;
+    // Before the invite exists: no code, no invite.
+    let address = invite_address(&state).await?;
+    let role = req.role;
+    let now = unix_now();
+    let created = db(&state.store, move |s| s.new_invite(&role, now)).await?;
+    let code = InviteCode::new(&address, &state.invites.fingerprint, &created.token)
+        .map_err(|_| ApiError(ErrorCode::Internal))?;
+    Ok(Json(proto::CreateInviteResponse {
+        id: created.id,
+        code: code.encode(),
+        expires_at: created.expires_at,
+    }))
+}
+
+/// `GET /v1/invites` (owners): pending invites and recent history.
+async fn list_invites(
+    State(store): State<Arc<Store>>,
+    Caller(me): Caller,
+) -> Result<Json<proto::InvitesResponse>, ApiError> {
+    owner_only(&me)?;
+    let invites = db(&store, |s| s.invites(unix_now())).await?;
+    Ok(Json(proto::InvitesResponse { invites }))
+}
+
+/// `DELETE /v1/invites/{id}` (owners): the code stops working.
+async fn revoke_invite(
+    State(store): State<Arc<Store>>,
+    Caller(me): Caller,
+    id: Result<Path<u64>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    owner_only(&me)?;
+    let Path(id) = id.map_err(|_| ApiError(ErrorCode::NotFound))?;
+    db(&store, move |s| s.revoke_invite(id, unix_now())).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /v1/devices/{id}` (owners): the device's secret stops working,
+/// its relay connection is closed and it leaves every peers list. Not
+/// the caller itself, not the last owner device.
+async fn remove_device(
+    State(state): State<AppState>,
+    Caller(me): Caller,
+    id: Result<Path<u64>, PathRejection>,
+) -> Result<StatusCode, ApiError> {
+    owner_only(&me)?;
+    let Path(id) = id.map_err(|_| ApiError(ErrorCode::NotFound))?;
+    let id = DeviceId(id);
+    let by = me.device_id;
+    db(&state.store, move |s| s.remove_device(id, Some(by))).await?;
+    state.relay.disconnect(id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn whoami(
@@ -274,8 +402,14 @@ async fn not_found() -> ApiError {
 }
 
 /// The API routes over `store`, with relay connections kept in `relay`;
-/// `/v1/server` shows `ports` until they are checked.
-pub fn router(store: Arc<Store>, relay: Arc<RelayHub>, ports: OutsidePorts) -> Router {
+/// `/v1/server` shows `ports` until they are checked; invite codes carry
+/// what `invites` says.
+pub fn router(
+    store: Arc<Store>,
+    relay: Arc<RelayHub>,
+    ports: OutsidePorts,
+    invites: InviteSettings,
+) -> Router {
     Router::new()
         .route(proto::path::INFO, get(info))
         .route(proto::path::REGISTER, post(register))
@@ -284,16 +418,21 @@ pub fn router(store: Arc<Store>, relay: Arc<RelayHub>, ports: OutsidePorts) -> R
         .route(proto::path::WHOAMI, get(whoami))
         .route(proto::path::RELAY, get(relay_upgrade))
         .route(proto::path::SERVER, get(server_status))
+        .route(proto::path::INVITES, get(list_invites).post(create_invite))
+        .route(proto::path::INVITE, delete(revoke_invite))
+        .route(proto::path::DEVICE, delete(remove_device))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(AppState {
             store,
             relay,
             ports,
+            invites: Arc::new(invites),
         })
 }
 
-/// [`serve_with_log`] without relay log lines.
+/// [`serve_with_log`] without relay log lines. Invite codes carry the
+/// listener's address ([`InviteAddress::for_listener`]).
 pub fn serve(
     listener: std::net::TcpListener,
     store: Arc<Store>,
@@ -315,11 +454,13 @@ pub fn serve_with_log(
     log: RelayLog,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
     let ports = OutsidePorts::for_listener(&listener);
-    serve_with_options(listener, store, tls, handle, log, ports)
+    let address = InviteAddress::for_listener(&listener);
+    serve_with_options(listener, store, tls, handle, log, ports, address)
 }
 
 /// [`serve_with_log`] with the ports `/v1/server` shows before the first
-/// check (from `coordinator.toml`).
+/// check (from `coordinator.toml`) and where invite codes take the
+/// coordinator's address from.
 pub fn serve_with_options(
     listener: std::net::TcpListener,
     store: Arc<Store>,
@@ -327,7 +468,12 @@ pub fn serve_with_options(
     handle: Handle<SocketAddr>,
     log: RelayLog,
     ports: OutsidePorts,
+    address: InviteAddress,
 ) -> std::io::Result<impl std::future::Future<Output = std::io::Result<()>> + Send + 'static> {
+    let invites = InviteSettings {
+        fingerprint: tls.fingerprint.clone(),
+        address,
+    };
     let config = RustlsConfig::from_config(tls::server_config(tls)?);
     let acceptor = RustlsAcceptor::new(config).handshake_timeout(CLIENT_TIMEOUT);
     let mut server = axum_server::from_tcp(listener)?
@@ -343,5 +489,7 @@ pub fn serve_with_options(
         .http1()
         .header_read_timeout(CLIENT_TIMEOUT);
     let hub = Arc::new(RelayHub::new(log));
-    Ok(server.serve(router(store, hub, ports).into_make_service_with_connect_info::<SocketAddr>()))
+    Ok(server.serve(
+        router(store, hub, ports, invites).into_make_service_with_connect_info::<SocketAddr>(),
+    ))
 }

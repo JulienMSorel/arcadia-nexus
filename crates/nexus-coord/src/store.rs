@@ -18,7 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus_core::device::{DeviceId, GuestAccess, Role};
 use nexus_core::identity::PublicKey;
-use nexus_core::proto::{DeviceRecord, ErrorCode};
+use nexus_core::proto::{
+    DeviceRecord, ErrorCode, InviteInfo, InviteState, INVITE_HISTORY_SECS, INVITE_TTL_SECS,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::api;
@@ -89,6 +91,13 @@ pub const MIGRATIONS: &[&str] = &[
         value       TEXT NOT NULL,
         updated_at  INTEGER NOT NULL
     );",
+    // 3 -> 4: invites expire 24 h after they were made and can be revoked
+    // (P2-02, decided 2026-12-07). Every existing invite gets
+    // `created_at + 24 h`, so an unused one older than that is refused
+    // from now on (`invite_expired`).
+    "ALTER TABLE invites ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE invites ADD COLUMN revoked_at INTEGER;
+    UPDATE invites SET expires_at = created_at + 86400;",
 ];
 
 /// Schema version this build writes.
@@ -113,6 +122,18 @@ pub enum StoreError {
     NewerSchema(u32),
     InviteUnknown,
     InviteUsed,
+    /// Not used within 24 h.
+    InviteExpired,
+    /// Revoked by an owner.
+    InviteRevoked,
+    /// No invite with this id.
+    InviteNotFound(u64),
+    /// No device with this id.
+    DeviceNotFound(DeviceId),
+    /// Removing this device would leave no owner device.
+    LastOwner,
+    /// A device asked to remove itself.
+    RemoveSelf,
     PublicKeyTaken,
     AddressSpaceFull,
     /// A guest invite names a device that does not exist.
@@ -136,6 +157,12 @@ impl std::fmt::Display for StoreError {
             ),
             StoreError::InviteUnknown => f.write_str("unknown invite"),
             StoreError::InviteUsed => f.write_str("invite already used"),
+            StoreError::InviteExpired => f.write_str("invite expired"),
+            StoreError::InviteRevoked => f.write_str("invite revoked"),
+            StoreError::InviteNotFound(id) => write!(f, "no invite {id}"),
+            StoreError::DeviceNotFound(id) => write!(f, "no device {id}"),
+            StoreError::LastOwner => f.write_str("this is the last owner device"),
+            StoreError::RemoveSelf => f.write_str("a device cannot remove itself"),
             StoreError::PublicKeyTaken => f.write_str("public key already registered"),
             StoreError::AddressSpaceFull => f.write_str("no free virtual IP"),
             StoreError::UnknownDevice(id) => write!(f, "no device {id}"),
@@ -158,14 +185,19 @@ impl From<StoreError> for ErrorCode {
         match e {
             StoreError::InviteUnknown => ErrorCode::InviteUnknown,
             StoreError::InviteUsed => ErrorCode::InviteUsed,
+            StoreError::InviteExpired => ErrorCode::InviteExpired,
+            StoreError::InviteRevoked => ErrorCode::InviteRevoked,
+            StoreError::InviteNotFound(_) | StoreError::DeviceNotFound(_) => ErrorCode::NotFound,
+            StoreError::LastOwner => ErrorCode::LastOwner,
+            StoreError::RemoveSelf => ErrorCode::RemoveSelf,
             StoreError::PublicKeyTaken => ErrorCode::PublicKeyTaken,
             StoreError::AddressSpaceFull => ErrorCode::AddressSpaceFull,
-            StoreError::Sqlite(_)
-            | StoreError::Io(_)
-            | StoreError::NewerSchema(_)
-            | StoreError::UnknownDevice(_)
-            | StoreError::NotAnOwner(_)
-            | StoreError::NoAccess => ErrorCode::Internal,
+            StoreError::UnknownDevice(_) | StoreError::NotAnOwner(_) | StoreError::NoAccess => {
+                ErrorCode::InvalidAccess
+            }
+            StoreError::Sqlite(_) | StoreError::Io(_) | StoreError::NewerSchema(_) => {
+                ErrorCode::Internal
+            }
         }
     }
 }
@@ -180,13 +212,35 @@ pub struct Registered {
     pub secret: String,
 }
 
+/// An invite just created.
+#[derive(Clone)]
+pub struct NewInvite {
+    pub id: u64,
+    /// The one-time token, shown once (inside the code) and stored only
+    /// as a hash.
+    pub token: String,
+    /// When it stops working if unused (Unix seconds).
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for NewInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewInvite")
+            .field("id", &self.id)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// The coordinator database. One connection behind a mutex: requests are
 /// small and few, and this keeps every write serialised.
 pub struct Store {
     conn: Mutex<Connection>,
 }
 
-fn now() -> i64 {
+/// The current time in Unix seconds.
+pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -329,18 +383,26 @@ impl Store {
             .pragma_query_value(None, "user_version", |r| r.get(0))?)
     }
 
-    /// Creates a one-time invite and returns its token (shown once). A
-    /// guest invite must name only existing owner devices, with ports.
+    /// Creates a one-time invite and returns its token (shown once). See
+    /// [`Store::new_invite`].
     pub fn create_invite(&self, role: &Role) -> Result<String, StoreError> {
+        Ok(self.new_invite(role, now())?.token)
+    }
+
+    /// Creates a one-time invite at `now`, valid for
+    /// [`INVITE_TTL_SECS`]. A guest invite must name only existing owner
+    /// devices, with ports.
+    pub fn new_invite(&self, role: &Role, now: i64) -> Result<NewInvite, StoreError> {
         let token = token::generate().map_err(StoreError::Io)?;
+        let expires_at = now + INVITE_TTL_SECS;
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Role::Guest { access } = role {
             check_owner_devices(&tx, access)?;
         }
         tx.execute(
-            "INSERT INTO invites (token_hash, role, created_at) VALUES (?1, ?2, ?3)",
-            params![token::hash(&token), role_text(role), now()],
+            "INSERT INTO invites (token_hash, role, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token::hash(&token), role_text(role), now, expires_at],
         )?;
         let invite_id = tx.last_insert_rowid();
         if let Role::Guest { access } = role {
@@ -352,31 +414,51 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(token)
+        Ok(NewInvite {
+            id: u64::try_from(invite_id).unwrap_or(0),
+            token,
+            expires_at,
+        })
     }
 
-    /// Redeems `invite` for a new device. `name` must be validated
-    /// already. Marks the invite used in the same transaction; a guest
-    /// gets the invite's ports per owner device.
+    /// Redeems `invite` for a new device now. See [`Store::register_at`].
     pub fn register(
         &self,
         invite: &str,
         public_key: &PublicKey,
         name: &str,
     ) -> Result<Registered, StoreError> {
+        self.register_at(invite, public_key, name, now())
+    }
+
+    /// Redeems `invite` for a new device at `now`. `name` must be validated
+    /// already. A used, revoked or expired invite is refused with its own
+    /// error. Marks the invite used in the same transaction; a guest gets
+    /// the invite's ports per owner device.
+    pub fn register_at(
+        &self,
+        invite: &str,
+        public_key: &PublicKey,
+        name: &str,
+        now: i64,
+    ) -> Result<Registered, StoreError> {
         let public_key = public_key.to_base64();
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(i64, String, bool)> = tx
+        let row: Option<(i64, String, bool, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT id, role, used FROM invites WHERE token_hash = ?1",
+                "SELECT id, role, used, expires_at, revoked_at FROM invites WHERE token_hash = ?1",
                 [token::hash(invite)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let (invite_id, role, used) = row.ok_or(StoreError::InviteUnknown)?;
-        if used {
-            return Err(StoreError::InviteUsed);
+        let (invite_id, role, used, expires_at, revoked_at) =
+            row.ok_or(StoreError::InviteUnknown)?;
+        match InviteState::at(used, revoked_at.is_some(), expires_at, now) {
+            InviteState::Used => return Err(StoreError::InviteUsed),
+            InviteState::Revoked => return Err(StoreError::InviteRevoked),
+            InviteState::Expired => return Err(StoreError::InviteExpired),
+            InviteState::Pending | InviteState::Unknown => {}
         }
         let access =
             access_rows(&tx, "invite_access", "invite_id", Some(invite_id))?.remove(&invite_id);
@@ -400,7 +482,7 @@ impl Store {
             nexus_core::vip::next_free(&used_ips).ok_or(StoreError::AddressSpaceFull)?;
 
         let secret = token::generate().map_err(StoreError::Io)?;
-        let at = now();
+        let at = now;
         tx.execute(
             "INSERT INTO devices (name, public_key, virtual_ip, role, secret_hash, created_at, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
@@ -495,6 +577,106 @@ impl Store {
         Ok(())
     }
 
+    /// The invites to show at `now`: every pending one, plus those used,
+    /// revoked or expired in the last [`INVITE_HISTORY_SECS`]; oldest
+    /// first. Never a token.
+    pub fn invites(&self, now: i64) -> Result<Vec<InviteInfo>, StoreError> {
+        let conn = self.lock();
+        let mut access = access_rows(&conn, "invite_access", "invite_id", None)?;
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.role, i.used, i.created_at, i.expires_at, i.used_at, i.used_by,
+                    i.revoked_at, d.name
+             FROM invites i LEFT JOIN devices d ON d.id = i.used_by
+             WHERE (i.used = 0 AND i.revoked_at IS NULL AND i.expires_at > ?1)
+                OR (CASE WHEN i.used = 1 THEN coalesce(i.used_at, i.created_at)
+                         WHEN i.revoked_at IS NOT NULL THEN i.revoked_at
+                         ELSE i.expires_at END) >= ?2
+             ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map(params![now, now - INVITE_HISTORY_SECS], |r| {
+            let id: i64 = r.get(0)?;
+            let role: String = r.get(1)?;
+            let used: bool = r.get(2)?;
+            let expires_at: i64 = r.get(4)?;
+            let revoked_at: Option<i64> = r.get(7)?;
+            Ok(InviteInfo {
+                id: u64::try_from(id).unwrap_or(0),
+                role: role_from_sql(&role, access.remove(&id))?,
+                state: InviteState::at(used, revoked_at.is_some(), expires_at, now),
+                created_at: r.get(3)?,
+                expires_at,
+                used_at: r.get(5)?,
+                used_by: r.get::<_, Option<i64>>(6)?.map(device_id),
+                used_by_name: r.get(8)?,
+                revoked_at,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Revokes unused invite `id` at `now`: its code stops working. An
+    /// already revoked or expired invite is fine (nothing changes for an
+    /// expired one but its state); a used one is refused.
+    pub fn revoke_invite(&self, id: u64, now: i64) -> Result<(), StoreError> {
+        let sql_invite = i64::try_from(id).map_err(|_| StoreError::InviteNotFound(id))?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(bool, Option<i64>)> = tx
+            .query_row(
+                "SELECT used, revoked_at FROM invites WHERE id = ?1",
+                [sql_invite],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            None => return Err(StoreError::InviteNotFound(id)),
+            Some((true, _)) => return Err(StoreError::InviteUsed),
+            Some((false, Some(_))) => return Ok(()),
+            Some((false, None)) => {}
+        }
+        tx.execute(
+            "UPDATE invites SET revoked_at = ?1 WHERE id = ?2",
+            params![now, sql_invite],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes device `id`: its secret stops working, it leaves every
+    /// peers list, and its endpoint and access rows go with it (an owner
+    /// device also leaves the access of every guest and pending invite).
+    /// `by` is the owner device asking (`None` from the command line): a
+    /// device cannot remove itself, and the last owner device cannot be
+    /// removed. Returns the removed device.
+    pub fn remove_device(
+        &self,
+        id: DeviceId,
+        by: Option<DeviceId>,
+    ) -> Result<DeviceRecord, StoreError> {
+        if by == Some(id) {
+            return Err(StoreError::RemoveSelf);
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let device = Self::devices_where(&tx, Some(sql_id(id)))?
+            .into_iter()
+            .next()
+            .ok_or(StoreError::DeviceNotFound(id))?;
+        if device.role.is_owner() {
+            let owners: i64 = tx.query_row(
+                "SELECT count(*) FROM devices WHERE role = ?1",
+                [ROLE_OWNER],
+                |r| r.get(0),
+            )?;
+            if owners <= 1 {
+                return Err(StoreError::LastOwner);
+            }
+        }
+        tx.execute("DELETE FROM devices WHERE id = ?1", [sql_id(id)])?;
+        tx.commit()?;
+        Ok(device)
+    }
+
     /// A `server_status` record (see [`crate::outside`]), `None` when
     /// missing or unreadable.
     pub fn server_record<T: serde::de::DeserializeOwned>(
@@ -563,7 +745,7 @@ mod tests {
     #[test]
     fn new_database_is_at_current_version() {
         let store = Store::open_in_memory().unwrap();
-        assert_eq!(store.version().unwrap(), 3);
+        assert_eq!(store.version().unwrap(), 4);
         assert_eq!(store.version().unwrap(), schema_version());
     }
 
@@ -709,8 +891,9 @@ mod tests {
         add(2, "Friend", 2, "guest", "25565,25566", guest_secret);
         add(3, "Laptop", 3, "owner", "", "s3");
         conn.execute(
-            "INSERT INTO invites (token_hash, role, ports, created_at) VALUES (?1, 'guest', '25565', 0)",
-            [token::hash(guest_invite)],
+            "INSERT INTO invites (token_hash, role, ports, created_at) VALUES (?1, 'guest', '25565', ?2)",
+            // Made an hour ago: still valid after the 3 -> 4 upgrade.
+            params![token::hash(guest_invite), now() - 3600],
         )
         .unwrap();
         conn.execute(
@@ -729,7 +912,7 @@ mod tests {
         write_v1(&path, &secret, &invite);
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.version().unwrap(), 3);
+        assert_eq!(store.version().unwrap(), 4);
         let all = store.devices().unwrap();
         let names: Vec<_> = all.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["PC", "Friend", "Laptop"]);
@@ -771,6 +954,198 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].endpoint, Some(ep2));
         assert!(all[0].endpoint_updated.is_some());
+    }
+
+    const T0: i64 = 1_800_000_000;
+
+    #[test]
+    fn invites_expire_after_24_hours() {
+        let store = Store::open_in_memory().unwrap();
+        let a = store.new_invite(&Role::Owner, T0).unwrap();
+        assert_eq!(a.expires_at, T0 + INVITE_TTL_SECS);
+        assert!(!format!("{a:?}").contains(&a.token));
+        // One second before the end it works; at the end it does not.
+        let b = store.new_invite(&Role::Owner, T0).unwrap();
+        assert!(matches!(
+            store.register_at(&b.token, &key(1), "pc", T0 + INVITE_TTL_SECS),
+            Err(StoreError::InviteExpired)
+        ));
+        let pc = store
+            .register_at(&a.token, &key(1), "pc", T0 + INVITE_TTL_SECS - 1)
+            .unwrap();
+        assert_eq!(pc.device_id, DeviceId(1));
+        // A used invite stays "used", even after it would have expired.
+        assert!(matches!(
+            store.register_at(&a.token, &key(2), "x", T0 + 10 * INVITE_TTL_SECS),
+            Err(StoreError::InviteUsed)
+        ));
+    }
+
+    #[test]
+    fn revoked_invites_are_refused_and_listed() {
+        let store = Store::open_in_memory().unwrap();
+        let pc = owner(&store, 1, "PC");
+        let role = Role::guest([(pc, [25565])]);
+        let pending = store.new_invite(&role, T0).unwrap();
+        let revoked = store.new_invite(&role, T0).unwrap();
+        let used = store.new_invite(&Role::Owner, T0).unwrap();
+        let old = store.new_invite(&Role::Owner, T0 - 30 * 86_400).unwrap();
+        store
+            .register_at(&used.token, &key(2), "Laptop", T0 + 5)
+            .unwrap();
+
+        store.revoke_invite(revoked.id, T0 + 10).unwrap();
+        store.revoke_invite(revoked.id, T0 + 20).unwrap(); // again: fine
+        assert!(matches!(
+            store.register_at(&revoked.token, &key(3), "x", T0 + 30),
+            Err(StoreError::InviteRevoked)
+        ));
+        assert!(matches!(
+            store.revoke_invite(used.id, T0),
+            Err(StoreError::InviteUsed)
+        ));
+        assert!(matches!(
+            store.revoke_invite(999, T0),
+            Err(StoreError::InviteNotFound(999))
+        ));
+
+        let list = store.invites(T0 + 60).unwrap();
+        let states: Vec<(u64, InviteState)> = list.iter().map(|i| (i.id, i.state)).collect();
+        assert!(states.contains(&(pending.id, InviteState::Pending)));
+        assert!(states.contains(&(revoked.id, InviteState::Revoked)));
+        assert!(states.contains(&(used.id, InviteState::Used)));
+        assert!(
+            !states.iter().any(|(id, _)| *id == old.id),
+            "a month-old expired invite is not listed: {states:?}"
+        );
+        let p = list.iter().find(|i| i.id == pending.id).unwrap();
+        assert_eq!(p.role, role);
+        assert_eq!(p.expires_at, T0 + INVITE_TTL_SECS);
+        let u = list.iter().find(|i| i.id == used.id).unwrap();
+        assert_eq!(u.used_by_name.as_deref(), Some("Laptop"));
+        assert_eq!(u.used_at, Some(T0 + 5));
+        assert_eq!(
+            list.iter().find(|i| i.id == revoked.id).unwrap().revoked_at,
+            Some(T0 + 10)
+        );
+
+        // A day later the pending one shows as expired; a week later it is
+        // gone from the list.
+        let later = store.invites(T0 + INVITE_TTL_SECS).unwrap();
+        assert_eq!(
+            later.iter().find(|i| i.id == pending.id).unwrap().state,
+            InviteState::Expired
+        );
+        let much_later = store
+            .invites(T0 + INVITE_TTL_SECS + INVITE_HISTORY_SECS + 1)
+            .unwrap();
+        assert!(!much_later.iter().any(|i| i.id == pending.id));
+    }
+
+    #[test]
+    fn removed_devices_lose_their_secret_and_access() {
+        let store = Store::open_in_memory().unwrap();
+        let pc = owner(&store, 1, "PC");
+        let laptop = owner(&store, 2, "Laptop");
+        let both = Role::guest([(pc, vec![25565]), (laptop, vec![8080])]);
+        let token = store.create_invite(&both).unwrap();
+        let friend = store.register(&token, &key(3), "Friend").unwrap();
+        store
+            .set_endpoint(friend.device_id, "203.0.113.9:41641".parse().unwrap())
+            .unwrap();
+        let pending = store
+            .create_invite(&Role::guest([(laptop, [8080])]))
+            .unwrap();
+
+        assert!(matches!(
+            store.remove_device(pc, Some(pc)),
+            Err(StoreError::RemoveSelf)
+        ));
+        assert!(matches!(
+            store.remove_device(DeviceId(99), Some(pc)),
+            Err(StoreError::DeviceNotFound(DeviceId(99)))
+        ));
+
+        // The guest goes: its secret stops working, it is gone.
+        let removed = store.remove_device(friend.device_id, Some(pc)).unwrap();
+        assert_eq!(removed.name, "Friend");
+        assert!(store.authenticate(&friend.secret).unwrap().is_none());
+        assert_eq!(store.devices().unwrap().len(), 2);
+
+        // The laptop goes: guests and invites lose their ports on it.
+        let token = store.create_invite(&both).unwrap();
+        let other = store.register(&token, &key(4), "Other").unwrap();
+        store.remove_device(laptop, None).unwrap();
+        let me = store.authenticate(&other.secret).unwrap().unwrap();
+        assert_eq!(me.role, Role::guest([(pc, [25565])]));
+        let reg = store.register(&pending, &key(5), "Late").unwrap();
+        assert_eq!(reg.role, Role::default(), "no access left");
+
+        // The PC is the last owner device now.
+        assert!(matches!(
+            store.remove_device(pc, None),
+            Err(StoreError::LastOwner)
+        ));
+        assert!(matches!(
+            store.remove_device(pc, Some(other.device_id)),
+            Err(StoreError::LastOwner)
+        ));
+    }
+
+    /// A version 3 file (P1-06): the PC, an invite made an hour ago, one
+    /// made two days ago, and one used two days ago.
+    #[test]
+    fn version_3_invites_get_24_hours_from_when_they_were_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coordinator.db");
+        let (fresh, stale) = ("f".repeat(43), "s".repeat(43));
+        let at = now();
+        {
+            let conn = Connection::open(&path).unwrap();
+            for sql in &MIGRATIONS[..3] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, name, public_key, virtual_ip, role, secret_hash, created_at)
+                 VALUES (1, 'PC', ?1, '100.64.0.1', 'owner', 'h1', 0)",
+                [key(1).to_base64()],
+            )
+            .unwrap();
+            let invite = |hash: &str, created: i64, used: bool| {
+                conn.execute(
+                    "INSERT INTO invites (token_hash, role, created_at, used, used_at, used_by)
+                     VALUES (?1, 'owner', ?2, ?3, ?4, ?5)",
+                    params![
+                        hash,
+                        created,
+                        used,
+                        used.then_some(created + 60),
+                        used.then_some(1)
+                    ],
+                )
+                .unwrap();
+            };
+            invite(&token::hash(&fresh), at - 3600, false);
+            invite(&token::hash(&stale), at - 2 * 86_400, false);
+            invite("used", at - 2 * 86_400, true);
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.version().unwrap(), 4);
+        let list = store.invites(at).unwrap();
+        let state = |id: u64| list.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(state(1).state, InviteState::Pending);
+        assert_eq!(state(1).expires_at, at - 3600 + INVITE_TTL_SECS);
+        assert_eq!(state(2).state, InviteState::Expired);
+        assert_eq!(state(3).state, InviteState::Used);
+        assert_eq!(state(3).used_by_name.as_deref(), Some("PC"));
+
+        assert!(matches!(
+            store.register(&stale, &key(2), "Old"),
+            Err(StoreError::InviteExpired)
+        ));
+        store.register(&fresh, &key(2), "Laptop").unwrap();
     }
 
     #[test]

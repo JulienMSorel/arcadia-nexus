@@ -172,8 +172,10 @@ pub enum Delivery {
 struct Conn {
     id: u64,
     tx: mpsc::Sender<Frame>,
-    /// Dropped when the connection is replaced, which stops its reader.
-    _kick: oneshot::Sender<()>,
+    /// Stops the connection's reader: dropped when the connection is
+    /// replaced ([`CloseReason::Replaced`]), or sent a reason
+    /// ([`RelayHub::disconnect`]).
+    kick: oneshot::Sender<CloseReason>,
 }
 
 /// The live relay connections, one per device.
@@ -199,17 +201,28 @@ impl RelayHub {
     }
 
     /// Registers a connection of `device`, closing the one it had.
-    fn attach(&self, device: DeviceId, tx: mpsc::Sender<Frame>, kick: oneshot::Sender<()>) -> u64 {
+    fn attach(
+        &self,
+        device: DeviceId,
+        tx: mpsc::Sender<Frame>,
+        kick: oneshot::Sender<CloseReason>,
+    ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.conns().insert(
-            device,
-            Conn {
-                id,
-                tx,
-                _kick: kick,
-            },
-        );
+        self.conns().insert(device, Conn { id, tx, kick });
         id
+    }
+
+    /// Closes the relay connection of `device` (removed from the
+    /// network); true when it had one. Frames already queued for it are
+    /// dropped.
+    pub fn disconnect(&self, device: DeviceId) -> bool {
+        match self.conns().remove(&device) {
+            Some(conn) => {
+                let _ = conn.kick.send(CloseReason::Removed);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Forgets connection `id` of `device`, unless a newer one replaced it.
@@ -321,15 +334,40 @@ impl Policy {
         now: Instant,
     ) -> Result<bool, CloseReason> {
         if needs_refresh(self.fetched, now, self.allowed.contains(&to)) {
-            let store = store.clone();
-            let all = tokio::task::spawn_blocking(move || store.devices()).await;
-            self.fetched = Some(now);
-            // On a database error the last list stays in use.
-            if let Ok(Ok(all)) = all {
-                self.allowed = relay_targets(me, &all).ok_or(CloseReason::Removed)?;
-            }
+            self.refresh(me, store, now).await?;
         }
         Ok(self.allowed.contains(&to))
+    }
+
+    /// Reloads the list when it is older than [`POLICY_TTL`] (on
+    /// keepalives, so a device removed from the command line, outside
+    /// `serve`, is closed even if it sends nothing else).
+    async fn refresh_if_stale(
+        &mut self,
+        me: DeviceId,
+        store: &Arc<Store>,
+        now: Instant,
+    ) -> Result<(), CloseReason> {
+        if needs_refresh(self.fetched, now, true) {
+            self.refresh(me, store, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn refresh(
+        &mut self,
+        me: DeviceId,
+        store: &Arc<Store>,
+        now: Instant,
+    ) -> Result<(), CloseReason> {
+        let store = store.clone();
+        let all = tokio::task::spawn_blocking(move || store.devices()).await;
+        self.fetched = Some(now);
+        // On a database error the last list stays in use.
+        if let Ok(Ok(all)) = all {
+            self.allowed = relay_targets(me, &all).ok_or(CloseReason::Removed)?;
+        }
+        Ok(())
     }
 }
 
@@ -339,7 +377,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     me: &DeviceRecord,
     mut rd: R,
     own: &mpsc::Sender<Frame>,
-    mut kick: oneshot::Receiver<()>,
+    mut kick: oneshot::Receiver<CloseReason>,
 ) -> CloseReason {
     let mut reader = FrameReader::new();
     let mut buf = vec![0u8; READ_BUF];
@@ -348,7 +386,8 @@ async fn read_loop<R: AsyncRead + Unpin>(
     let mut logged = HashSet::new();
     loop {
         let read = tokio::select! {
-            _ = &mut kick => return CloseReason::Replaced,
+            // Sender dropped: a newer connection replaced this one.
+            reason = &mut kick => return reason.unwrap_or(CloseReason::Replaced),
             read = tokio::time::timeout(IDLE_TIMEOUT, rd.read(&mut buf)) => read,
         };
         let n = match read {
@@ -395,6 +434,12 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     }
                 }
                 Frame::KeepAlive => {
+                    if let Err(reason) = policy
+                        .refresh_if_stale(me.device_id, store, Instant::now())
+                        .await
+                    {
+                        return reason;
+                    }
                     let _ = own.try_send(Frame::KeepAlive);
                 }
                 Frame::Deliver { .. } | Frame::Refused { .. } => return CloseReason::Unexpected,
@@ -504,6 +549,19 @@ mod tests {
         assert_eq!(rx2.recv().await, Some(Frame::KeepAlive));
         hub.detach(DeviceId(2), second);
         assert!(hub.connected().is_empty());
+
+        // A removed device's connection is told why it closes.
+        let (tx3, _rx3) = mpsc::channel(2);
+        let (kick3, mut kicked3) = oneshot::channel();
+        hub.attach(DeviceId(3), tx3, kick3);
+        assert!(hub.disconnect(DeviceId(3)));
+        assert_eq!(kicked3.try_recv(), Ok(CloseReason::Removed));
+        assert!(hub.connected().is_empty());
+        assert!(!hub.disconnect(DeviceId(3)));
+        assert_eq!(
+            hub.deliver(DeviceId(3), Frame::KeepAlive),
+            Delivery::Offline
+        );
     }
 
     #[test]
