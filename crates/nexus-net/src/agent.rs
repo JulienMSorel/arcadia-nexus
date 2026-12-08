@@ -9,8 +9,10 @@
 //! The decisions are pure functions with unit tests ([`desired_peers`],
 //! [`endpoint_from_advertised`], [`endpoint_from_whoami`],
 //! [`retry_delay`], [`with_paths`]); [`Agent`] is the thin I/O around
-//! them. When the coordinator cannot be reached, the tunnels keep running
-//! with the last known peers and the agent retries with a growing delay.
+//! them. Each sync also hands the guest port filter its rules
+//! ([`Policy::from_peers`]); before the first one every peer is closed.
+//! When the coordinator cannot be reached, the tunnels keep running with
+//! the last known peers and the agent retries with a growing delay.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -27,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::coord_client::{split_host_port, CoordClient, CoordError, Secret};
 use crate::engine::{Engine, Output, PeerSpec, PeerStatus};
+use crate::filter::Policy;
 use crate::path::PathKind;
 use crate::peer_sync::{diff, PeerChange};
 use crate::relay_client::{RelayClient, RelayInbound};
@@ -392,6 +395,9 @@ impl Agent {
     ) -> Result<Agent, CoordError> {
         let client = CoordClient::new(&settings.coordinator, &settings.fingerprint)?;
         let mut engine = Engine::empty(&identity.private_key, identity.virtual_ip);
+        // Until the first sync says who is a guest, every peer may only
+        // answer flows this device opened (fail closed, CLAUDE.md rule 3).
+        engine.set_policy(Policy::closed());
         let own_key = identity.private_key.public_key();
         let cached: Vec<KnownPeer> = cached
             .into_iter()
@@ -441,22 +447,7 @@ impl Agent {
             Ok(answer) => answer,
             Err(e) => return (Output::default(), events, Err(e)),
         };
-        let own_key = self.identity.private_key.public_key();
-        let mut desired = desired_peers(&own_key, self.identity.virtual_ip, &answer.peers);
-        let (output, evidence) = {
-            let mut engine = lock(&self.engine);
-            let changes = diff(&engine.announced_peers(), &desired.specs());
-            events.extend(change_events(&changes, &self.known, &desired.peers));
-            let output = engine.apply_changes(&changes);
-            let status = engine.status();
-            with_paths(&mut desired.peers, &status);
-            (output, outside_evidence(&desired.peers, &status))
-        };
-        if desired.skipped > 0 {
-            events.push(AgentEvent::PeersSkipped(desired.skipped));
-        }
-        self.known = desired.peers;
-
+        let (output, evidence) = self.apply_answer(&answer, &mut events);
         let result = self.report_endpoint(&mut events, evidence);
         if result.is_ok() {
             events.push(AgentEvent::PeersSynced(self.known.clone()));
@@ -469,6 +460,44 @@ impl Agent {
             }
         }
         (output, events, result)
+    }
+
+    /// Applies a peers list without asking the coordinator: the peers
+    /// (difference to the running engine) and the guest port filter
+    /// rules. [`Agent::sync_once`] does the same with the list it fetched;
+    /// tests use this to change permissions without a coordinator call.
+    pub fn apply_peers(&mut self, answer: &proto::PeersResponse) -> (Output, Vec<AgentEvent>) {
+        let mut events = Vec::new();
+        let (output, _) = self.apply_answer(answer, &mut events);
+        (output, events)
+    }
+
+    /// The peers and filter rules of `answer`, applied to the engine
+    /// under one lock, so a new peer never runs without its rule. Returns
+    /// the engine's output and the outside evidence to report.
+    fn apply_answer(
+        &mut self,
+        answer: &proto::PeersResponse,
+        events: &mut Vec<AgentEvent>,
+    ) -> (Output, Option<proto::server::DirectEvidence>) {
+        let own_key = self.identity.private_key.public_key();
+        let mut desired = desired_peers(&own_key, self.identity.virtual_ip, &answer.peers);
+        let policy = Policy::from_peers(answer.me.device_id, &answer.me.role, &answer.peers);
+        let (output, evidence) = {
+            let mut engine = lock(&self.engine);
+            engine.set_policy(policy);
+            let changes = diff(&engine.announced_peers(), &desired.specs());
+            events.extend(change_events(&changes, &self.known, &desired.peers));
+            let output = engine.apply_changes(&changes);
+            let status = engine.status();
+            with_paths(&mut desired.peers, &status);
+            (output, outside_evidence(&desired.peers, &status))
+        };
+        if desired.skipped > 0 {
+            events.push(AgentEvent::PeersSkipped(desired.skipped));
+        }
+        self.known = desired.peers;
+        (output, evidence)
     }
 
     /// Picks and reports this device's endpoint (with `evidence` of a
@@ -887,6 +916,8 @@ mod tests {
         .peers;
         let mut agent = Agent::new(settings, identity, cached.clone()).unwrap();
         assert_eq!(agent.known_peers(), &cached[..]);
+        // Cached peers may only answer until a sync says who is a guest.
+        assert_eq!(agent.engine().lock().unwrap().policy(), &Policy::closed());
         assert_eq!(agent.engine().lock().unwrap().status().len(), 1);
 
         let (out, events, wait) = agent.step();

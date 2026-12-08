@@ -55,11 +55,12 @@ impl fmt::Display for Notice {
                 if *drops != DropCounts::default() {
                     lines.push(format!(
                         "dropped: {} without route, {} unknown datagrams, {} not allowed, \
-                         {} without endpoint",
+                         {} without endpoint, {} by the port filter",
                         drops.no_route,
                         drops.unknown_datagram,
                         drops.not_allowed,
-                        drops.no_endpoint
+                        drops.no_endpoint,
+                        drops.filtered
                     ));
                 }
                 write!(f, "{}", lines.join("\n"))
