@@ -21,6 +21,9 @@ build = "build.rs"
 [dependencies]
 nexus-core.workspace = true
 nexus-net = { path = "../nexus-net" }
+# Minecraft server status (Server List Ping, P2-03); no new third-party
+# crates (serde_json is already here).
+nexus-ports = { path = "../nexus-ports" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "glow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

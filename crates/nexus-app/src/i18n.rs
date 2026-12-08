@@ -1,7 +1,7 @@
 //! Texts of the app, from the shared `i18n/*.json` files, embedded at build
 //! time like the coordinator's: console (`agent.*`, `service.*`) and window
 //! (`app.*`, `nav.*`, `settings.*`, `theme.*`, `devices.*`, `invites.*`,
-//! `tray.*`).
+//! `minecraft.*`, `tray.*`).
 
 use std::collections::BTreeMap;
 
@@ -99,7 +99,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Key prefixes this app owns in the shared i18n files.
-    const PREFIXES: [&str; 11] = [
+    const PREFIXES: [&str; 12] = [
         "agent.",
         "app.",
         "nav.",
@@ -111,6 +111,7 @@ pub(crate) mod tests {
         "join.",
         "uninstall.",
         "invites.",
+        "minecraft.",
     ];
 
     fn app_keys(m: &BTreeMap<String, String>) -> Vec<String> {
@@ -141,6 +142,7 @@ pub(crate) mod tests {
             include_str!("install/exec.rs"),
             include_str!("gui/join.rs"),
             include_str!("gui/uninstall.rs"),
+            include_str!("minecraft_view.rs"),
         ];
         let mut keys = Vec::new();
         for source in sources {

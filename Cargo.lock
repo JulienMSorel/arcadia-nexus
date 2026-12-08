@@ -2215,6 +2215,7 @@ dependencies = [
  "eframe",
  "nexus-core",
  "nexus-net",
+ "nexus-ports",
  "serde",
  "serde_json",
  "sha2",

@@ -23,6 +23,8 @@ mod icons;
 mod install;
 mod invite_worker;
 mod invites_view;
+mod mc_worker;
+mod minecraft_view;
 #[cfg(windows)]
 mod platform;
 mod service;
