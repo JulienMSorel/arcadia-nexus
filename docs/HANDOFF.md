@@ -116,6 +116,32 @@ Read this before starting any work, and update it when you finish one.
   Nexus" (row "Fase 2"); Greg approved them on 2026-12-07.
 - P2-05 may embed the official unmodified `wintun.dll` (Greg, 2026-12-07,
   exception in CLAUDE.md); the DLL is never committed.
+- **P2-04 merged** (PR #21, 2026-12-07): the Invites screen (owner devices
+  only): pending invites with time left and Revoke, invited people with
+  Remove, new invite for a friend (ports per owner device, Minecraft
+  preset) or an own device, code card with Copy. The window, running as the
+  user that joined, reads `device.toml`/`config.toml` read-only and calls
+  the coordinator on a background thread (no IPC). Lists refresh every
+  30 s while open. **Untested:** ONBOARDING 6.6 with the real service.
+- **P2-05 merged** (PR #22, 2026-12-07): a downloaded `ArcadiaNexus.exe`
+  started on a PC with no joined device opens the "Join a network" window;
+  one admin prompt joins first, then installs to
+  `%ProgramFiles%\Arcadia Nexus` (exe + embedded `wintun.dll`), installs
+  and starts the service and adds a Start menu shortcut. Uninstall is in
+  Settings (installed copy only; device data kept unless ticked).
+  - The code reaches the elevated step through a `%TEMP%` file restricted
+    to the user, Administrators and SYSTEM, deleted once read.
+  - `wintun.dll` is embedded only when `NEXUS_WINTUN_DLL` points at the
+    official DLL (`build-windows.ps1` requires a Valid WireGuard LLC
+    signature). Without it the exe has no DLL and the installer says so.
+    `Build-Nexus.cmd` runs the build script of its own checkout first, so
+    the check applies from builds of `main` onwards.
+  - Every build is version 0.1.0: bump the version per release, or the
+    "update installed exe" offer never shows.
+  - A joined PC with no service (like Greg's laptop) now shows "Install
+    Arcadia Nexus" when the exe starts without arguments.
+  - **Untested:** ONBOARDING 6.7 (UAC, SmartScreen, real wintun, service,
+    shortcut, uninstall, visuals).
 
 ## 2. Decisions (grill, 2026-12-04)
 
