@@ -27,6 +27,10 @@ notes from there unless Greg asks.
   Exception: fonts under SIL OFL 1.1 may be bundled as assets, each with
   its licence file next to it (Greg, 2026-12-04; the five theme fonts in
   `crates/nexus-app/assets/fonts/`). No other font licences.
+  Exception: the official amd64 `wintun.dll` (Wintun prebuilt-binaries
+  licence) may be embedded unmodified in `ArcadiaNexus.exe` at build time
+  and extracted on install (Greg, 2026-12-07). The DLL itself is never
+  committed; the build takes it from outside the repo and checks its hash.
 
 ## Rules
 

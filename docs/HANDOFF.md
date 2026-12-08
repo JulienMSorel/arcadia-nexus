@@ -77,11 +77,20 @@ Read this before starting any work, and update it when you finish one.
 - **All phase 1 code is merged.** Phase 1 closes when Greg's manual tests
   pass: 6.1 (LAN ping), 6.2 (hotspot), 6.3 (relay), 6.4 (window, tray,
   service) and 6.5 (DuckDNS and ports). After that: share project memory.
-- **Phase 2 is planned** (TASKS.md, 2026-12-07). Known gap, fixed first by
-  P2-01: owner devices do not filter packets from guests yet. Today only
-  the coordinator's peers list limits what a guest sees, so a joined guest
-  could reach any port on the PC. Invite no friends before P2-01 is
-  merged.
+- **Phase 2 is planned** (TASKS.md, 2026-12-07).
+- **P2-01 merged** (PR #19, 2026-12-07): the guest port filter in
+  `nexus-net::filter`, on every device. An owner device lets a guest in
+  only on TCP/UDP ports from `role.access[this device]`, plus replies to
+  flows the owner opened; everything else from a guest is dropped (direct
+  and relayed). A guest device also refuses to send anything else (defence
+  in depth). Rules swap at every sync; before the first sync every peer is
+  closed (only replies), so a device that cannot reach the coordinator at
+  start accepts no new inbound connections until it syncs. The status line
+  counts "N by the port filter".
+  **Untested:** the real adapter: from a guest,
+  `Test-NetConnection 100.64.0.1 -Port 25565` succeeds and `-Port 3389` /
+  `-Port 445` fail. Follow-up: keep role/reach in `peers.json` so the
+  cached peers get their rules before the first sync.
 - **P2-03 merged** (PR #16, 2026-12-07): `nexus_ports::ping` asks a
   Minecraft Java server for its status (Server List Ping): version, players,
   plain-text MOTD, mod loader (NeoForge/Forge from explicit markers only).
@@ -104,10 +113,9 @@ Read this before starting any work, and update it when you finish one.
   - **Untested:** a real join with a code from outside, and codes pasted
     through chat apps. The window does not use the invite API yet (P2-04).
 - Phase 2 mockups (P2-00) are on the canvas artifact "Maquetas de Arcadia
-  Nexus" (row "Fase 2"), waiting for Greg's approval before P2-04/P2-05.
-- Open point for P2-05: embedding `wintun.dll` in the exe uses Wintun's
-  prebuilt-binaries licence (redistribution of the unmodified DLL), which
-  is not on CLAUDE.md's list. Ask Greg before P2-05 starts.
+  Nexus" (row "Fase 2"); Greg approved them on 2026-12-07.
+- P2-05 may embed the official unmodified `wintun.dll` (Greg, 2026-12-07,
+  exception in CLAUDE.md); the DLL is never committed.
 
 ## 2. Decisions (grill, 2026-12-04)
 
@@ -125,6 +133,8 @@ Read this before starting any work, and update it when you finish one.
 | Invite expiry | An unused invite expires after 24 h, and it works once (Greg, 2026-12-07) |
 | Friend install | One `ArcadiaNexus.exe` that installs itself on first run with a single administrator prompt (service and `wintun.dll` included); unsigned, so SmartScreen warns (Greg, 2026-12-07) |
 | Guest app | A simple view: Greg's Minecraft server status and `100.64.0.1:25565` to copy, nothing else (Greg, 2026-12-07) |
+| wintun.dll | Embedded unmodified in `ArcadiaNexus.exe` at build time, extracted on install; never committed; licence exception in CLAUDE.md (Greg, 2026-12-07) |
+| Phase 2 mockups | Invites, Minecraft (owner), Unirme, guest view: approved as published (Greg, 2026-12-07) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
