@@ -2217,6 +2217,7 @@ dependencies = [
  "nexus-net",
  "serde",
  "serde_json",
+ "sha2",
  "sys-locale",
  "tempfile",
  "toml",
