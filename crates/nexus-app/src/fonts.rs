@@ -201,6 +201,7 @@ mod tests {
                     "settings.",
                     "theme.",
                     "devices.",
+                    "invites.",
                     "tray.",
                     "service.",
                 ];
