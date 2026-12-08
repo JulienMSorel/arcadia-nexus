@@ -98,7 +98,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// Key prefixes this app owns in the shared i18n files.
-    const PREFIXES: [&str; 8] = [
+    const PREFIXES: [&str; 10] = [
         "agent.",
         "app.",
         "nav.",
@@ -107,6 +107,8 @@ pub(crate) mod tests {
         "devices.",
         "tray.",
         "service.",
+        "join.",
+        "uninstall.",
     ];
 
     fn app_keys(m: &BTreeMap<String, String>) -> Vec<String> {
@@ -130,6 +132,10 @@ pub(crate) mod tests {
             include_str!("gui/mod.rs"),
             include_str!("gui/screens.rs"),
             include_str!("tray.rs"),
+            include_str!("install/mod.rs"),
+            include_str!("install/exec.rs"),
+            include_str!("gui/join.rs"),
+            include_str!("gui/uninstall.rs"),
         ];
         let mut keys = Vec::new();
         for source in sources {

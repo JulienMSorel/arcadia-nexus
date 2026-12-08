@@ -971,6 +971,12 @@ fn settings(app: &mut App, ui: &mut Ui, main: Rect) {
                     &[("path", &app.prefs.path.display().to_string())],
                 ),
                 app.t("settings.about.fonts"),
+                match crate::install::WINTUN {
+                    Some(dll) => app
+                        .texts
+                        .tf("settings.about.wintun", &[("sha256", dll.sha256)]),
+                    None => app.t("settings.about.wintun_none"),
+                },
             ];
             for line in about {
                 let g = paint::wrapped(
@@ -987,6 +993,8 @@ fn settings(app: &mut App, ui: &mut Ui, main: Rect) {
                 ui.add_space(4.0);
                 notice(app, ui, Dot::Warn, &app.t("settings.title"), &err);
             }
+            ui.add_space(12.0);
+            super::uninstall::section(app, ui, width);
             ui.add_space(20.0);
         });
 }
