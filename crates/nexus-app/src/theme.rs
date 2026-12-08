@@ -185,6 +185,10 @@ pub struct Theme {
     pub offline: Rgb,
     /// Problem dot (coordinator not answering).
     pub warn: Rgb,
+    /// Text of the "Revoke" and "Remove" buttons (Invites), and their
+    /// border.
+    pub danger: Rgb,
+    pub danger_border: Rgb,
     /// Opacity of the accent tint behind the detail icon.
     pub tint_alpha: f64,
     /// Corner radius of cards, rows, buttons (px).
@@ -240,6 +244,8 @@ pub const ORO_ARCANO: Theme = Theme {
     guest: Rgb(0xc49bf0),
     offline: Rgb(0x6c6478),
     warn: Rgb(0xe8845c),
+    danger: Rgb(0xf0a39a),
+    danger_border: Rgb(0x4a3340),
     tint_alpha: 0.14,
     radius: 8,
     brand_size: 15.0,
@@ -271,6 +277,8 @@ pub const GRAFITO: Theme = Theme {
     guest: Rgb(0xb08cf0),
     offline: Rgb(0x5d6873),
     warn: Rgb(0xe0875a),
+    danger: Rgb(0xf0998c),
+    danger_border: Rgb(0x4a3234),
     tint_alpha: 0.14,
     radius: 6,
     brand_size: 16.0,
@@ -302,6 +310,8 @@ pub const CLARO: Theme = Theme {
     guest: Rgb(0x6a3fc0),
     offline: Rgb(0x8a837d),
     warn: Rgb(0xb4561c),
+    danger: Rgb(0xb42318),
+    danger_border: Rgb(0xefc4bd),
     tint_alpha: 0.08,
     radius: 4,
     brand_size: 20.0,
@@ -317,6 +327,12 @@ impl Theme {
     /// The accent tint behind the detail panel's icon.
     pub fn tint(&self) -> Rgb {
         self.accent.over(self.bg, self.tint_alpha)
+    }
+
+    /// The fill of a chosen port chip (Invites): the accent tint over a
+    /// card, as the mockup's `rgba(226,179,60,.14)`.
+    pub fn chip_on(&self) -> Rgb {
+        self.accent.over(self.surface, self.tint_alpha)
     }
 
     /// Every text colour on every background the window draws it on
@@ -348,6 +364,27 @@ impl Theme {
             ("link", self.accent_text, self.surface),
             ("link on background", self.accent_text, self.bg),
             ("tooltip", self.text, self.surface),
+            ("revoke and remove buttons", self.danger, self.surface),
+            (
+                "revoke and remove buttons hovered",
+                self.danger,
+                self.raised,
+            ),
+            (
+                "revoke button on the new invite",
+                self.danger,
+                self.selected,
+            ),
+            ("chosen port chip", self.text, self.chip_on()),
+            ("port chip not chosen", self.text_muted, self.raised),
+            (
+                "time left of the new invite",
+                self.accent_text,
+                self.selected,
+            ),
+            ("invite code", self.text, self.title_bar),
+            ("port error", self.warn, self.surface),
+            ("option card text", self.text_muted, self.selected),
         ]
     }
 }
@@ -401,6 +438,10 @@ mod tests {
         assert_eq!(GRAFITO.accent.hex(), "#5aa9e6");
         assert_eq!(CLARO.bg.hex(), "#ffffff");
         assert_eq!(CLARO.accent.hex(), "#e23d12");
+        // Invites: the mockup's "Revocar"/"Quitar" colours.
+        assert_eq!(ORO_ARCANO.danger.hex(), "#f0a39a");
+        assert_eq!(ORO_ARCANO.danger_border.hex(), "#4a3340");
+        assert_eq!(ORO_ARCANO.chip_on(), Rgb(0x3c2f2e));
         assert_eq!([ORO_ARCANO.radius, GRAFITO.radius, CLARO.radius], [8, 6, 4]);
         assert_eq!(
             [ORO_ARCANO.dark, GRAFITO.dark, CLARO.dark],
