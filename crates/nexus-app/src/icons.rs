@@ -31,13 +31,17 @@ pub enum Icon {
     Screen,
     UserPlus,
     Gear,
+    /// The `+` of the "New" button (Invites).
+    Plus,
+    /// Two sheets: "Copy code".
+    Copy,
 }
 
 impl Icon {
     /// Stroke width in viewBox units.
     pub fn stroke(self) -> f32 {
         match self {
-            Icon::Nexus => 2.0,
+            Icon::Nexus | Icon::Plus => 2.0,
             _ => 1.8,
         }
     }
@@ -146,6 +150,18 @@ impl Icon {
                     r: 3.0,
                 },
                 Closed(gear_outline()),
+            ],
+            Icon::Plus => vec![
+                line(&[(12.0, 5.0), (12.0, 19.0)]),
+                line(&[(5.0, 12.0), (19.0, 12.0)]),
+            ],
+            Icon::Copy => vec![
+                RoundRect {
+                    min: (9.0, 9.0),
+                    size: (12.0, 12.0),
+                    r: 2.0,
+                },
+                line(&[(5.0, 15.0), (5.0, 5.0), (5.6, 3.6), (7.0, 3.0), (17.0, 3.0)]),
             ],
         }
     }
@@ -259,6 +275,8 @@ mod tests {
             Icon::Screen,
             Icon::UserPlus,
             Icon::Gear,
+            Icon::Plus,
+            Icon::Copy,
         ] {
             let shapes = icon.shapes();
             assert!(!shapes.is_empty());

@@ -63,10 +63,11 @@ name or token.
 ## 4. Invites and trust
 
 An invite is **one line of text** to paste (no link; decision
-2026-12-07), made on the PC with `ArcadiaNexusCoord.exe invite` and used
-with `ArcadiaNexus.exe join --code <code>`. It works **once**, and only
+2026-12-07), made on the PC with `ArcadiaNexusCoord.exe invite` or on
+any owner device in the window's Invites screen (P2-04), and used with
+`ArcadiaNexus.exe join --code <code>`. It works **once**, and only
 within **24 hours**; an owner can revoke it before that (`invites revoke
-<id>` or `DELETE /v1/invites/{id}`).
+<id>`, "Revoke" in the window, or `DELETE /v1/invites/{id}`).
 
 The code carries only what the new device needs to find and trust the
 coordinator: its address (`host:port`), the SHA-256 fingerprint of its
@@ -401,8 +402,8 @@ ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
   computer name. `--advertise` sets `advertised_endpoint` (see below).
   Client calls for the owner-only invite API are in
   `nexus_net::coord_client` (`create_invite`, `invites`,
-  `revoke_invite`, `remove_device`, `CoordClient::for_code`); the window
-  does not use them yet.
+  `revoke_invite`, `remove_device`, `CoordClient::for_code`); the
+  window's Invites screen uses them (P2-04, see the window section).
 - **run** creates the `ArcadiaNexus` adapter with the device's virtual
   IP, opens UDP `wireguard_port`, starts with the peers of the last run
   (`peers.json`) and then, every `sync_interval_secs` (15 s): fetches
@@ -475,7 +476,7 @@ thread), `transport` (sends an engine `Output` over UDP or the relay),
 socket, relay inbound, timer, agent thread). Keys are
 `nexus_core::identity` keys.
 `nexus-app` modules: `cli`, `i18n` (`agent.*`, `app.*`, `nav.*`,
-`settings.*`, `theme.*`, `devices.*`, `tray.*`, `service.*` keys embedded
+`settings.*`, `theme.*`, `devices.*`, `invites.*`, `tray.*`, `service.*` keys embedded
 with `include_str!`), `console` (every printed sentence), `store` (data
 folder, `status.json`, window settings), `main` (glue); the window's
 modules are listed in the next section.
@@ -603,11 +604,43 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   "Shared with you" on a guest's device) with virtual IP, path and
   latency or last seen; the detail panel shows connection (path,
   latency, transferred, encryption) and device cards and "Copy IP".
-  Minecraft, Files, Remote screen and Invites show "Coming in phase N".
+  Minecraft, Files and Remote screen show "Coming in phase N".
   The window reads `status.json` every 2 s and never writes the agent's
   files. Starting the exe again brings the running window forward (one
   window per Windows session). Started by a double click, it closes its
   own console window.
+- **Invites** (P2-04, owner devices only): the nav item and the
+  Devices "Invite" button appear only when this device is an owner
+  (role from `status.json`; with no role there, the window asks the
+  coordinator once). Middle column: "Pending" lists each unused invite
+  (for a friend with its ports per device, or for an own device) with
+  the time left of its 24 h, updated live, and "Revoke"
+  (`DELETE /v1/invites/{id}`); used, expired and revoked invites are
+  left out. "Invited people" lists guest devices with virtual IP and
+  their ports per owner device; "Remove" asks for confirmation in the
+  row, then calls `DELETE /v1/devices/{id}`. Right column, "New
+  invite": a friend (per owner device, this one first, port chips: a
+  Minecraft 25565 chip, on for this device only, and "+ Other port";
+  ports 1-65535, at most 32 per device as the coordinator allows, at
+  least one in all) or a device of mine (full access). "Create code"
+  calls `POST /v1/invites`; the `nexus1:` code then shows in that card
+  only (monospace, selectable, "Copy code", "Expires in 24 h · works
+  only once"); the form stays locked until "New" and the card goes
+  when the invite stops being pending. The code lives only in memory:
+  never logged, never written to disk (`Created`'s `Debug` hides it).
+  Coordinator errors (`no_public_address` with the `address set`
+  command, `invalid_access`, `forbidden`, network, certificate,
+  unknown device, used invite, last owner, ...) are en/es sentences,
+  never raw codes. The window reads `device.toml` (id, secret) and
+  `config.toml` (coordinator, fingerprint) from the data folder as the
+  signed-in user, without writing them and without IPC to the service:
+  `device.toml` is readable by the account that ran `join`,
+  administrators and SYSTEM, so another Windows account gets "This
+  window cannot read this device's identity"; a device that has not
+  joined, or a damaged file, gets its own notice. Every call runs on a
+  background thread (`invite_worker`) and is followed by a refresh; the
+  lists also refresh when the screen opens and every 30 s while it is
+  open.
 - **Tray icon**: click opens the window; menu: Open, a status line,
   "Close the window" (the service keeps the network running). Closing
   the window (X) only hides it to the tray.
@@ -645,15 +678,27 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
 Modules: `theme` (tokens, WCAG contrast), `fonts`, `icons` (the
 mockups' line icons, rasterized for the window and tray icons),
 `status` (file format, `Tracker`), `view` (pure view models and texts
-for the list, detail panel, status band and tray), `gui` (`mod`: app
-state; `screens`; `paint`), `tray`, `service`, `platform` (single
-instance, console). Tests: theme contrast for every pair, mockup
+for the list, detail panel, status band and tray), `invites_view`
+(pure: time left, port chips and the new-invite form, the Pending and
+Invited people rows, error and notice texts), `invite_worker` (reads
+the device and coordinator settings, calls the coordinator on a
+background thread, answers over a channel), `gui` (`mod`: app state;
+`screens`; `invites`: the Invites screen; `paint`), `tray`, `service`,
+`platform` (single instance, console). Tests: theme contrast for every
+pair (including the Invites danger buttons, chips and code box), mockup
 colours, fonts on the `wght` axis, status file round trip and tracker
 (including the server block), view models on the mockup network (owner
 and guest) and the band with the server status, config upgrade
-2 -> 3, CLI (`window`, `service ...`), service error texts. Not covered
-by tests: the window itself, the tray and the service under Windows
-(section 6.4).
+2 -> 3, CLI (`window`, `service ...`), service error texts; for
+Invites: time-left wording, port parsing (1-65535, digits only) and the
+32-per-device limit, the form's role and summary, the Pending and
+Invited people rows on the mockup network in en and es, expiry, nav
+visibility, every coordinator error and file problem to its en/es text
+(no raw codes), reading the settings without rewriting an old config,
+an unreachable coordinator giving a network message, and the code never
+showing in `Debug`. Not covered by tests: the window itself, the tray
+and the service under Windows (section 6.4), the Invites screen against
+a real network (section 6.6).
 
 ### `nexus-ports` Minecraft server status (P2-03)
 
@@ -1094,6 +1139,44 @@ If it does not work:
 | `The port-check service did not answer as expected` | ifconfig.co down or rate limiting; it retries (30 min, doubling up to 6 h) |
 | UDP stays `not verified yet` | the laptop's path is `relay` (UDP forward or the PC's UDP firewall rule); the laptop is on the home Wi-Fi (a LAN or hairpin address is no evidence); the PC agent is an older build or not running |
 | Band shows no server lines | the device is a guest (only owner devices see it), or its agent is an older build; wait 15 s for a sync |
+
+### 6.6 Invites screen in the window (P2-04)
+
+Claude checked the screen against a throwaway coordinator on
+`127.0.0.1` (two owner devices, two guests) in all three themes and both
+languages; untested: a real network, another Windows account, a guest
+device, and pasting the copied code into `join`. On the PC (joined and
+running as in 6.2 or 6.4, coordinator `serve` running):
+
+1. Open `ArcadiaNexus.exe` with the Windows account that ran `join`.
+   The nav shows "Invites"; open it. "Invited people" lists the guests
+   with their ports ("Minecraft on <PC>"), "Pending" any unused invite
+   with "expires in ..." (compare with `ArcadiaNexusCoord.exe invites`).
+2. "A friend": the PC has "Minecraft · 25565" ticked, the laptop
+   unticked. Click "+ Other port" on the PC, type `70000`, "Add": a
+   red line says a port goes from 1 to 65535. Type `8080`, "Add": a
+   new chip. Untick everything: "Create code" is greyed and the line
+   says to choose at least one port. Tick 25565 again.
+3. "Create code": the code card appears with `nexus1:...`, "Copy code"
+   shows "Code copied"; paste it into Notepad: the same line. The new
+   invite is at the top of "Pending" with "expires in 24 h".
+   `ArcadiaNexusCoord.exe invites` lists it as a guest invite with the
+   chosen ports.
+4. "Revoke" on it: it leaves "Pending" and the code card goes away;
+   `invites` shows it revoked.
+5. "New", "A device of mine", "Create code": an owner code. Join the
+   laptop with it (`join --code`, as in 6.2) if you want to check it;
+   the pending row goes and the card closes within 30 s.
+6. Make a guest code, join a test guest with it, then "Remove" on that
+   guest, confirm: it leaves "Invited people" and can no longer connect
+   (`ArcadiaNexusCoord.exe devices` no longer lists it).
+7. Stop `serve`, click "Revoke" or "Create code": "Could not reach the
+   coordinator at ..." (no raw error). Start it again; the lists come
+   back within 30 s or on reopening the screen.
+8. On a guest device the nav has no "Invites" and Devices has no
+   "Invite" button. With another Windows account the screen says it
+   cannot read this device's identity.
+9. Switch themes and language in Settings: the screen follows.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
