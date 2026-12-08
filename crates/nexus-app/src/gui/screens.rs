@@ -20,8 +20,6 @@ use crate::view::{self, AgentState, DeviceRow, Dot};
 
 /// How long the "Copied" note stays.
 const TOAST_FOR: Duration = Duration::from_millis(2500);
-/// The command the Invites panel points to until phase 2.
-const INVITE_COMMAND: &str = "ArcadiaNexusCoord.exe invite --role owner";
 
 /// A command shown in running text stays on one line.
 fn unbroken(command: &str) -> String {
@@ -92,6 +90,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     match app.screen {
         Screen::Devices => devices(app, ui, main),
         Screen::Settings => settings(app, ui, main),
+        Screen::Invites => super::invites::screen(app, ui, main),
         other => coming_soon(app, ui, main, other),
     }
 
@@ -109,7 +108,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
 }
 
 /// A child `Ui` limited to `rect`, laid out top-down.
-fn child(ui: &mut Ui, rect: Rect, salt: &str) -> Ui {
+pub(super) fn child(ui: &mut Ui, rect: Rect, salt: &str) -> Ui {
     ui.new_child(
         UiBuilder::new()
             .id_salt(salt)
@@ -338,6 +337,9 @@ fn nav(app: &mut App, ui: &mut Ui, rect: Rect) {
     // Items: 9 px padding around a 14 px line (about 18 px), 2 px apart.
     let item_h = 36.0;
     for screen in Screen::ALL {
+        if screen == Screen::Invites && !super::invites::visible(app) {
+            continue;
+        }
         let r = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), item_h));
         let response = ui
             .interact(
@@ -454,7 +456,13 @@ fn nav(app: &mut App, ui: &mut Ui, rect: Rect) {
 // --- Devices ---------------------------------------------------------------
 
 /// The screen title (H1) in the theme's title font.
-fn heading(app: &App, painter: &egui::Painter, text: &str, left: f32, mid_y: f32) -> Rect {
+pub(super) fn heading(
+    app: &App,
+    painter: &egui::Painter,
+    text: &str,
+    left: f32,
+    mid_y: f32,
+) -> Rect {
     let theme = &app.theme;
     let g = paint::spaced(
         painter,
@@ -493,18 +501,21 @@ fn devices(app: &mut App, ui: &mut Ui, main: Rect) {
         head.min.x,
         head.center().y,
     );
-    let invite = app.t("devices.invite");
-    let bw = paint::button_width(ui, &invite, true);
-    let brect = Rect::from_min_size(
-        Pos2::new(head.max.x - bw, head.min.y),
-        Vec2::new(bw, layout::BUTTON_H),
-    );
-    let r = ui
-        .interact(brect, ui.scope_id().with("invite"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    paint::paint_button(ui, &theme, brect, &r, &invite, Some(Icon::UserPlus), true);
-    if r.clicked() {
-        app.screen = Screen::Invites;
+    // "Invite" only where invites can be made: owner devices.
+    if super::invites::visible(app) {
+        let invite = app.t("devices.invite");
+        let bw = paint::button_width(ui, &invite, true);
+        let brect = Rect::from_min_size(
+            Pos2::new(head.max.x - bw, head.min.y),
+            Vec2::new(bw, layout::BUTTON_H),
+        );
+        let r = ui
+            .interact(brect, ui.scope_id().with("invite"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        paint::paint_button(ui, &theme, brect, &r, &invite, Some(Icon::UserPlus), true);
+        if r.clicked() {
+            app.screen = Screen::Invites;
+        }
     }
 
     let rest = Rect::from_min_max(
@@ -604,7 +615,7 @@ fn devices(app: &mut App, ui: &mut Ui, main: Rect) {
 }
 
 /// Muted text that wraps.
-fn muted(app: &App, ui: &mut Ui, text: &str) {
+pub(super) fn muted(app: &App, ui: &mut Ui, text: &str) {
     let g = paint::wrapped(
         ui.painter(),
         text,
@@ -617,7 +628,7 @@ fn muted(app: &App, ui: &mut Ui, text: &str) {
 }
 
 /// A card with a dot, a title and wrapped text (empty states).
-fn notice(app: &App, ui: &mut Ui, dot: Dot, title: &str, body: &str) {
+pub(super) fn notice(app: &App, ui: &mut Ui, dot: Dot, title: &str, body: &str) {
     let theme = &app.theme;
     let w = ui.available_width();
     let painter = ui.painter().clone();
@@ -1231,20 +1242,7 @@ fn coming_soon(app: &mut App, ui: &mut Ui, main: Rect, screen: Screen) {
         c(theme.text_muted),
         text_w,
     );
-    let cli = (screen == Screen::Invites).then(|| {
-        paint::wrapped(
-            &painter,
-            &app.texts.tf(
-                "app.coming_soon.cli",
-                &[("command", &unbroken(INVITE_COMMAND))],
-            ),
-            paint::body(size::DETAIL),
-            c(theme.accent_text),
-            text_w,
-        )
-    });
-    let text_h =
-        title.size().y + 6.0 + body.size().y + cli.as_ref().map_or(0.0, |g| 10.0 + g.size().y);
+    let text_h = title.size().y + 6.0 + body.size().y;
     let h = 18.0 + text_h.max(layout::DETAIL_ICON) + 18.0;
     let card = Rect::from_min_size(Pos2::new(inner.min.x, head.max.y + 16.0), Vec2::new(w, h));
     painter.rect(
@@ -1270,12 +1268,7 @@ fn coming_soon(app: &mut App, ui: &mut Ui, main: Rect, screen: Screen) {
     let th = title.size().y;
     painter.galley(Pos2::new(x, y), title, c(theme.text));
     y += th + 6.0;
-    let bh = body.size().y;
     painter.galley(Pos2::new(x, y), body, c(theme.text_muted));
-    y += bh;
-    if let Some(cli) = cli {
-        painter.galley(Pos2::new(x, y + 10.0), cli, c(theme.accent_text));
-    }
 }
 
 // --- Toast -------------------------------------------------------------------

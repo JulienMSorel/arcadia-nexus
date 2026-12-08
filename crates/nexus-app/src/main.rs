@@ -21,6 +21,8 @@ mod gui;
 mod i18n;
 mod icons;
 mod install;
+mod invite_worker;
+mod invites_view;
 #[cfg(windows)]
 mod platform;
 mod service;

@@ -1,12 +1,15 @@
 //! The window (eframe/egui): title bar, navigation with the status band,
-//! the devices list with its detail panel, Settings, and "coming in phase
-//! N" panels for the rest. It reads `status.json` every two seconds and
-//! never writes the agent's files; theme and language go to the user's
-//! own settings file ([`crate::store::Prefs`]).
+//! the devices list with its detail panel, Invites (owner devices only,
+//! [`invites`]), Settings, and "coming in phase N" panels for the rest.
+//! It reads `status.json` every two seconds and never writes the agent's
+//! files; theme and language go to the user's own settings file
+//! ([`crate::store::Prefs`]). The Invites screen talks to the coordinator
+//! from a background thread ([`crate::invite_worker`]).
 //!
 //! Closing the window hides it; the tray icon brings it back or closes it
 //! for good (the service keeps the network running either way).
 
+mod invites;
 pub mod join;
 mod paint;
 mod screens;
@@ -92,10 +95,9 @@ impl Screen {
     pub fn coming(self) -> Option<(u8, &'static str)> {
         match self {
             Screen::Minecraft => Some((2, "app.coming_soon.minecraft")),
-            Screen::Invites => Some((2, "app.coming_soon.invites")),
             Screen::Files => Some((3, "app.coming_soon.files")),
             Screen::Remote => Some((4, "app.coming_soon.screen")),
-            Screen::Devices | Screen::Settings => None,
+            Screen::Devices | Screen::Invites | Screen::Settings => None,
         }
     }
 }
@@ -131,6 +133,7 @@ pub struct App {
     tray_line: String,
     /// "Uninstall" in Settings (P2-05).
     uninstall: uninstall::Uninstall,
+    invites: invites::Invites,
 }
 
 pub fn app_icon(theme: &Theme) -> IconData {
@@ -188,6 +191,7 @@ impl App {
             options.locale.as_deref(),
         );
         let theme = ThemeId::from_config(&options.config.theme).theme();
+        let invites = invites::Invites::new(options.data.clone(), ctx.clone());
         let mut app = App {
             data: options.data,
             prefs: options.prefs,
@@ -208,6 +212,7 @@ impl App {
             tray: None,
             tray_line: String::new(),
             uninstall: uninstall::Uninstall::new(),
+            invites,
         };
         app.apply_theme(ctx);
         app.read_status();
@@ -336,6 +341,7 @@ impl eframe::App for App {
             self.read_status();
             self.tray_line = view::tray_status(&self.texts, self.status.as_ref(), unix_now());
         }
+        invites::tick(self);
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
             tray.update(&self.texts, &self.tray_line);
