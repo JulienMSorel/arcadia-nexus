@@ -65,9 +65,33 @@ only by you, administrators and SYSTEM. Details and the two-network test:
 two devices away from home through the relay:
 [section 6.3](docs/ONBOARDING.md#63-two-devices-away-from-home-through-the-relay-p1-05).
 
+## How a friend joins
+
+Send your friend two things: `ArcadiaNexus.exe` and an invite code
+(`ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565`).
+They:
+
+1. Double click `ArcadiaNexus.exe`. The file is not signed, so Windows
+   SmartScreen may warn: "More info" → "Run anyway".
+2. Paste the code into "Join a network" (it is checked as they type) and
+   keep or change the computer's name.
+3. Click "Join and install" and answer **Yes** to the one administrator
+   prompt.
+
+The app installs itself in `C:\Program Files\Arcadia Nexus` with
+`wintun.dll`, joins with the code, starts the network service and opens.
+Running the downloaded file again just opens the installed app (or
+offers an update when the file is newer). To remove it: Settings →
+Uninstall (the device's identity is kept unless they tick "Also
+delete"). The release build embeds the official `wintun.dll` when
+`NEXUS_WINTUN_DLL` points at it (never committed). Details:
+[docs/ONBOARDING.md, the friend installer](docs/ONBOARDING.md#nexus-app-friend-installer-p2-05)
+and [section 6.6](docs/ONBOARDING.md#66-a-friend-installs-with-one-exe-p2-05).
+
 ## Window, tray icon and service
 
-`ArcadiaNexus.exe` with no arguments opens the window: your devices and
+`ArcadiaNexus.exe` with no arguments opens the window on a PC that has
+joined (`ArcadiaNexus.exe window` always does): your devices and
 guests with their virtual IP, path (direct or relay) and latency or last
 seen, a detail panel with "Copy IP", and Settings with three themes
 (Oro arcano, Grafito, Claro) and the language, remembered for your
