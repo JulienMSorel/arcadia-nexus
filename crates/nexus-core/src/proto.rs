@@ -11,6 +11,10 @@
 //! | GET    | `/v1/whoami`   | bearer | -                     | [`WhoAmIResponse`]     |
 //! | GET    | `/v1/relay`    | bearer | - (HTTP/1.1 Upgrade)  | 101, then [`relay`] frames |
 //! | GET    | `/v1/server`   | bearer, owner only | -     | [`server::ServerStatus`] |
+//! | POST   | `/v1/invites`  | bearer, owner only | [`CreateInviteRequest`] | [`CreateInviteResponse`] |
+//! | GET    | `/v1/invites`  | bearer, owner only | -     | [`InvitesResponse`]    |
+//! | DELETE | `/v1/invites/{id}` | bearer, owner only | - | 204, no body          |
+//! | DELETE | `/v1/devices/{id}` | bearer, owner only | - | 204, no body          |
 //!
 //! Bearer = `Authorization: Bearer <secret>`, the secret from register.
 //! Every error answer is an [`ErrorResponse`]: `{"error": "<code>"}`.
@@ -44,6 +48,122 @@ pub mod path {
     pub const WHOAMI: &str = "/v1/whoami";
     pub const RELAY: &str = "/v1/relay";
     pub const SERVER: &str = "/v1/server";
+    /// `POST` creates an invite, `GET` lists them.
+    pub const INVITES: &str = "/v1/invites";
+    /// Route pattern of [`invite`] (axum syntax).
+    pub const INVITE: &str = "/v1/invites/{id}";
+    /// Route pattern of [`device`] (axum syntax).
+    pub const DEVICE: &str = "/v1/devices/{id}";
+
+    /// `DELETE` revokes invite `id`.
+    pub fn invite(id: u64) -> String {
+        format!("{INVITES}/{id}")
+    }
+
+    /// `DELETE` removes device `id`.
+    pub fn device(id: crate::device::DeviceId) -> String {
+        format!("/v1/devices/{id}")
+    }
+}
+
+/// An unused invite stops working this long after it was made (Greg,
+/// 2026-12-07: 24 h, and it works once).
+pub const INVITE_TTL_SECS: i64 = 24 * 60 * 60;
+/// `GET /v1/invites` also lists invites used, expired or revoked this
+/// recently.
+pub const INVITE_HISTORY_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// `POST /v1/invites` (owner devices only): a one-time invite for an owner
+/// device or a guest. A guest's `access` names owner devices and the
+/// ports on each: `{"role": {"kind": "guest", "access": [{"device": 1,
+/// "ports": [25565]}]}}`; an owner invite is `{"role": {"kind": "owner"}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    pub role: Role,
+}
+
+/// Answer to `POST /v1/invites`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateInviteResponse {
+    /// The invite's id, for `DELETE /v1/invites/{id}`.
+    pub id: u64,
+    /// The text code the new device pastes ([`crate::invite`]); holds the
+    /// one-time token, so it is shown once and never listed again.
+    pub code: String,
+    /// When it stops working if unused (Unix seconds).
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for CreateInviteResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateInviteResponse")
+            .field("id", &self.id)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Where an invite stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InviteState {
+    /// Unused and still valid.
+    Pending,
+    /// A device registered with it.
+    Used,
+    /// Unused past `expires_at`.
+    Expired,
+    /// Revoked by an owner before anyone used it.
+    Revoked,
+    /// A state this build does not know (newer coordinator).
+    #[serde(other)]
+    Unknown,
+}
+
+impl InviteState {
+    /// The state of an invite at `now`: used wins, then revoked, then
+    /// expired (`now >= expires_at`).
+    pub fn at(used: bool, revoked: bool, expires_at: i64, now: i64) -> Self {
+        if used {
+            InviteState::Used
+        } else if revoked {
+            InviteState::Revoked
+        } else if now >= expires_at {
+            InviteState::Expired
+        } else {
+            InviteState::Pending
+        }
+    }
+}
+
+/// One invite in `GET /v1/invites`. Never its token or code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteInfo {
+    pub id: u64,
+    /// Owner, or guest with its ports per owner device.
+    pub role: Role,
+    pub state: InviteState,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub used_at: Option<i64>,
+    /// The device that registered with it (`None` once that device was
+    /// removed).
+    #[serde(default)]
+    pub used_by: Option<DeviceId>,
+    #[serde(default)]
+    pub used_by_name: Option<String>,
+    #[serde(default)]
+    pub revoked_at: Option<i64>,
+}
+
+/// Answer to `GET /v1/invites`: every pending invite, plus those used,
+/// expired or revoked in the last [`INVITE_HISTORY_SECS`], oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitesResponse {
+    pub invites: Vec<InviteInfo>,
 }
 
 /// `POST /v1/register`: a new device redeems a one-time invite.
@@ -309,6 +429,20 @@ pub enum ErrorCode {
     /// The caller may not use this call (a guest asking for an
     /// owner-only answer such as `/v1/server`).
     Forbidden,
+    /// The invite was not used within [`INVITE_TTL_SECS`].
+    InviteExpired,
+    /// An owner revoked the invite.
+    InviteRevoked,
+    /// A guest invite that names an unknown device, a guest device, no
+    /// ports, or too many ports.
+    InvalidAccess,
+    /// The coordinator does not know its public address, so it cannot
+    /// make a code (`ArcadiaNexusCoord.exe address set <host:port>`).
+    NoPublicAddress,
+    /// Removing this device would leave no owner device.
+    LastOwner,
+    /// A device cannot remove itself.
+    RemoveSelf,
     Internal,
     /// A code this build does not know (sent by a newer coordinator).
     #[serde(other)]
@@ -323,13 +457,18 @@ impl ErrorCode {
             | ErrorCode::InvalidInvite
             | ErrorCode::InvalidPublicKey
             | ErrorCode::InvalidName
-            | ErrorCode::InvalidEndpoint => 400,
+            | ErrorCode::InvalidEndpoint
+            | ErrorCode::InvalidAccess => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::InviteUnknown | ErrorCode::InviteUsed | ErrorCode::Forbidden => 403,
+            ErrorCode::InviteUnknown
+            | ErrorCode::InviteUsed
+            | ErrorCode::InviteExpired
+            | ErrorCode::InviteRevoked
+            | ErrorCode::Forbidden => 403,
             ErrorCode::NotFound => 404,
-            ErrorCode::PublicKeyTaken => 409,
+            ErrorCode::PublicKeyTaken | ErrorCode::LastOwner | ErrorCode::RemoveSelf => 409,
             ErrorCode::UpgradeRequired => 426,
-            ErrorCode::AddressSpaceFull => 503,
+            ErrorCode::AddressSpaceFull | ErrorCode::NoPublicAddress => 503,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
         }
     }
@@ -350,6 +489,12 @@ impl ErrorCode {
             ErrorCode::AddressSpaceFull => "address_space_full",
             ErrorCode::UpgradeRequired => "upgrade_required",
             ErrorCode::Forbidden => "forbidden",
+            ErrorCode::InviteExpired => "invite_expired",
+            ErrorCode::InviteRevoked => "invite_revoked",
+            ErrorCode::InvalidAccess => "invalid_access",
+            ErrorCode::NoPublicAddress => "no_public_address",
+            ErrorCode::LastOwner => "last_owner",
+            ErrorCode::RemoveSelf => "remove_self",
             ErrorCode::Internal => "internal",
             ErrorCode::Unknown => "unknown",
         }
@@ -1469,6 +1614,75 @@ mod tests {
     }
 
     #[test]
+    fn invite_management_shapes() {
+        let guest = CreateInviteRequest {
+            role: Role::guest([(PC, [25565])]),
+        };
+        assert_eq!(
+            to_json(&guest),
+            json!({"role": {"kind": "guest", "access": [{"device": 1, "ports": [25565]}]}})
+        );
+        let owner: CreateInviteRequest =
+            serde_json::from_value(json!({"role": {"kind": "owner"}})).unwrap();
+        assert_eq!(owner.role, Role::Owner);
+
+        let created = CreateInviteResponse {
+            id: 7,
+            code: "nexus1:secret-part".into(),
+            expires_at: 1_700_086_400,
+        };
+        assert_eq!(
+            to_json(&created),
+            json!({"id": 7, "code": "nexus1:secret-part", "expires_at": 1_700_086_400})
+        );
+        assert!(!format!("{created:?}").contains("secret-part"));
+
+        let used = InviteInfo {
+            id: 7,
+            role: Role::guest([(PC, [25565])]),
+            state: InviteState::Used,
+            created_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            used_at: Some(1_700_000_100),
+            used_by: Some(DeviceId(3)),
+            used_by_name: Some("Friend".into()),
+            revoked_at: None,
+        };
+        let list = InvitesResponse {
+            invites: vec![used.clone()],
+        };
+        let value = to_json(&list);
+        assert_eq!(value["invites"][0]["state"], "used");
+        assert_eq!(value["invites"][0]["used_by"], 3);
+        assert_eq!(
+            serde_json::from_value::<InvitesResponse>(value).unwrap(),
+            list
+        );
+        // Older or newer coordinators: missing fields and unknown states.
+        let bare: InviteInfo = serde_json::from_value(json!({
+            "id": 1, "role": {"kind": "owner"}, "state": "paused",
+            "created_at": 1, "expires_at": 2
+        }))
+        .unwrap();
+        assert_eq!(bare.state, InviteState::Unknown);
+        assert_eq!(bare.used_by, None);
+
+        assert_eq!(path::invite(7), "/v1/invites/7");
+        assert_eq!(path::device(DeviceId(3)), "/v1/devices/3");
+    }
+
+    #[test]
+    fn invite_states() {
+        let at = |used, revoked, now| InviteState::at(used, revoked, 100, now);
+        assert_eq!(at(false, false, 99), InviteState::Pending);
+        assert_eq!(at(false, false, 100), InviteState::Expired);
+        assert_eq!(at(false, true, 50), InviteState::Revoked);
+        assert_eq!(at(false, true, 500), InviteState::Revoked);
+        assert_eq!(at(true, false, 500), InviteState::Used);
+        assert_eq!(INVITE_TTL_SECS, 86_400);
+    }
+
+    #[test]
     fn error_codes() {
         let all = [
             ErrorCode::BadJson,
@@ -1484,6 +1698,12 @@ mod tests {
             ErrorCode::AddressSpaceFull,
             ErrorCode::UpgradeRequired,
             ErrorCode::Forbidden,
+            ErrorCode::InviteExpired,
+            ErrorCode::InviteRevoked,
+            ErrorCode::InvalidAccess,
+            ErrorCode::NoPublicAddress,
+            ErrorCode::LastOwner,
+            ErrorCode::RemoveSelf,
             ErrorCode::Internal,
         ];
         for code in all {
@@ -1498,6 +1718,13 @@ mod tests {
         assert_eq!(ErrorCode::AddressSpaceFull.status(), 503);
         assert_eq!(ErrorCode::UpgradeRequired.status(), 426);
         assert_eq!(ErrorCode::Forbidden.status(), 403);
+        assert_eq!(ErrorCode::InviteExpired.as_str(), "invite_expired");
+        assert_eq!(ErrorCode::InviteRevoked.as_str(), "invite_revoked");
+        assert_eq!(ErrorCode::InviteExpired.status(), 403);
+        assert_eq!(ErrorCode::InvalidAccess.status(), 400);
+        assert_eq!(ErrorCode::LastOwner.status(), 409);
+        assert_eq!(ErrorCode::RemoveSelf.status(), 409);
+        assert_eq!(ErrorCode::NoPublicAddress.status(), 503);
         let newer: ErrorResponse =
             serde_json::from_value(json!({"error": "rate_limited"})).unwrap();
         assert_eq!(newer.error, ErrorCode::Unknown);

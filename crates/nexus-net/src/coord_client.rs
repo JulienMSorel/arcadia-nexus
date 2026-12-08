@@ -19,8 +19,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus_core::device::DeviceId;
+use nexus_core::device::{DeviceId, Role};
 use nexus_core::identity::PublicKey;
+use nexus_core::invite::InviteCode;
 use nexus_core::proto::{self, ErrorCode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -356,6 +357,12 @@ impl CoordClient {
         })
     }
 
+    /// A client for the coordinator an invite code names, pinning the
+    /// certificate the code carries.
+    pub fn for_code(code: &InviteCode) -> Result<Self, CoordError> {
+        Self::new(&code.coordinator(), &code.fingerprint_text())
+    }
+
     /// Changes the connect/read/write timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -424,6 +431,42 @@ impl CoordClient {
             }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Creates a one-time invite, valid 24 h (`POST /v1/invites`, owner
+    /// devices only: a guest gets `forbidden`). The answer's `code` is the
+    /// only copy of the token: show it, never log it.
+    pub fn create_invite(
+        &self,
+        secret: &Secret,
+        role: &Role,
+    ) -> Result<proto::CreateInviteResponse, CoordError> {
+        let body = proto::CreateInviteRequest { role: role.clone() };
+        self.call_json("POST", proto::path::INVITES, Some(secret), Some(&body))
+    }
+
+    /// Pending invites and those used, expired or revoked in the last week
+    /// (`GET /v1/invites`, owner devices only).
+    pub fn invites(&self, secret: &Secret) -> Result<proto::InvitesResponse, CoordError> {
+        self.call_json::<_, ()>("GET", proto::path::INVITES, Some(secret), None)
+    }
+
+    /// Revokes unused invite `id`: its code stops working
+    /// (`DELETE /v1/invites/{id}`, owner devices only). A used invite
+    /// answers `invite_used`, an unknown one `not_found`.
+    pub fn revoke_invite(&self, secret: &Secret, id: u64) -> Result<(), CoordError> {
+        self.call("DELETE", &proto::path::invite(id), Some(secret), None)
+            .map(|_| ())
+    }
+
+    /// Removes device `id` from the network: its secret stops working,
+    /// its relay connection is closed and nobody sees it any more
+    /// (`DELETE /v1/devices/{id}`, owner devices only). Refused with
+    /// `remove_self` for the calling device and `last_owner` for the last
+    /// owner device.
+    pub fn remove_device(&self, secret: &Secret, id: DeviceId) -> Result<(), CoordError> {
+        self.call("DELETE", &proto::path::device(id), Some(secret), None)
+            .map(|_| ())
     }
 
     /// This device's address as the coordinator sees it.
@@ -829,6 +872,145 @@ mod tests {
         let who: proto::WhoAmIResponse =
             serde_json::from_str(r#"{"device_id":2,"address":"203.0.113.7:50123","x":0}"#).unwrap();
         assert_eq!(who.address, "203.0.113.7:50123".parse().unwrap());
+    }
+
+    /// The invite and device management calls against the real
+    /// coordinator on 127.0.0.1 (nexus-coord is a dev-dependency).
+    mod live {
+        use super::*;
+        use nexus_coord::store::Store;
+        use nexus_coord::{cli, server, tls};
+        use nexus_core::identity::PrivateKey;
+        use nexus_core::proto::InviteState;
+
+        struct Coordinator {
+            addr: SocketAddr,
+            fingerprint: String,
+            store: Arc<Store>,
+            handle: axum_server::Handle<SocketAddr>,
+            _runtime: tokio::runtime::Runtime,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Drop for Coordinator {
+            fn drop(&mut self) {
+                self.handle.shutdown();
+            }
+        }
+
+        fn start() -> Coordinator {
+            let dir = tempfile::tempdir().unwrap();
+            let material = tls::load_or_create(dir.path()).unwrap();
+            let store = Arc::new(Store::open(&dir.path().join(cli::DB_FILE)).unwrap());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = axum_server::Handle::new();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            {
+                let _guard = runtime.enter();
+                let serving =
+                    server::serve(listener, store.clone(), &material, handle.clone()).unwrap();
+                runtime.spawn(serving);
+            }
+            Coordinator {
+                addr,
+                fingerprint: material.fingerprint,
+                store,
+                handle,
+                _runtime: runtime,
+                _dir: dir,
+            }
+        }
+
+        fn join(client: &CoordClient, invite: &str, name: &str) -> Registration {
+            let key = PrivateKey::generate().public_key();
+            client.register(&Secret::new(invite), &key, name).unwrap()
+        }
+
+        fn refused(result: Result<impl fmt::Debug, CoordError>) -> ErrorCode {
+            result.unwrap_err().code().unwrap()
+        }
+
+        #[test]
+        fn owners_create_list_and_revoke_invites_and_remove_devices() {
+            let coord = start();
+            let client = CoordClient::new(&coord.addr.to_string(), &coord.fingerprint).unwrap();
+            let pc = join(
+                &client,
+                &coord.store.create_invite(&Role::Owner).unwrap(),
+                "PC",
+            );
+
+            // A guest invite; the friend's client comes from the code alone.
+            let role = Role::guest([(pc.device_id, [25565])]);
+            let created = client.create_invite(&pc.secret, &role).unwrap();
+            assert!(!format!("{created:?}").contains(&created.code));
+            let code = InviteCode::parse(&created.code).unwrap();
+            let friend_client = CoordClient::for_code(&code).unwrap();
+            assert_eq!(friend_client.address(), client.address());
+            let friend = join(&friend_client, &code.token_text(), "Friend");
+
+            // Listed as used by the friend; a second one pending, then
+            // revoked.
+            let second = client.create_invite(&pc.secret, &Role::Owner).unwrap();
+            let list = client.invites(&pc.secret).unwrap().invites;
+            let used = list.iter().find(|i| i.id == created.id).unwrap();
+            assert_eq!(used.state, InviteState::Used);
+            assert_eq!(used.used_by, Some(friend.device_id));
+            assert_eq!(used.role, role);
+            let pending = list.iter().find(|i| i.id == second.id).unwrap();
+            assert_eq!(pending.state, InviteState::Pending);
+            assert_eq!(pending.expires_at, second.expires_at);
+            client.revoke_invite(&pc.secret, second.id).unwrap();
+            let token = InviteCode::parse(&second.code).unwrap().token_text();
+            let key = PrivateKey::generate().public_key();
+            assert_eq!(
+                refused(client.register(&Secret::new(token), &key, "Late")),
+                ErrorCode::InviteRevoked
+            );
+            assert_eq!(
+                refused(client.revoke_invite(&pc.secret, created.id)),
+                ErrorCode::InviteUsed
+            );
+            assert_eq!(
+                refused(client.revoke_invite(&pc.secret, 999)),
+                ErrorCode::NotFound
+            );
+
+            // A guest may do none of it.
+            assert_eq!(
+                refused(client.create_invite(&friend.secret, &Role::Owner)),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                refused(client.invites(&friend.secret)),
+                ErrorCode::Forbidden
+            );
+            assert_eq!(
+                refused(client.remove_device(&friend.secret, pc.device_id)),
+                ErrorCode::Forbidden
+            );
+
+            // Removing: not oneself; the friend goes and its secret dies.
+            assert_eq!(
+                refused(client.remove_device(&pc.secret, pc.device_id)),
+                ErrorCode::RemoveSelf
+            );
+            client.remove_device(&pc.secret, friend.device_id).unwrap();
+            assert!(client.peers(&pc.secret).unwrap().peers.is_empty());
+            assert_eq!(
+                refused(client.peers(&friend.secret)),
+                ErrorCode::Unauthorized
+            );
+            assert_eq!(
+                refused(client.remove_device(&pc.secret, friend.device_id)),
+                ErrorCode::NotFound
+            );
+        }
     }
 
     #[test]

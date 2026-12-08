@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
+use nexus_core::device::Role;
 use nexus_core::proto::ErrorCode;
 
 /// Longest device name accepted, in characters.
@@ -54,6 +55,24 @@ pub fn canonical_addr(addr: SocketAddr) -> SocketAddr {
             None => addr,
         },
         IpAddr::V4(_) => addr,
+    }
+}
+
+/// Checks the role of an invite asked for over the API: a guest needs at
+/// least one port, no port 0, and at most [`MAX_GUEST_PORTS`] per owner
+/// device. Whether the devices exist and are owner devices is checked
+/// by the store.
+pub fn check_invite_role(role: &Role) -> Result<(), ErrorCode> {
+    let Role::Guest { access } = role else {
+        return Ok(());
+    };
+    let ports_ok = access
+        .values()
+        .all(|p| p.len() <= MAX_GUEST_PORTS && !p.contains(&0));
+    if ports_ok && access.values().any(|p| !p.is_empty()) {
+        Ok(())
+    } else {
+        Err(ErrorCode::InvalidAccess)
     }
 }
 
@@ -115,6 +134,26 @@ mod tests {
         assert!(validate_endpoint("224.0.0.1:41641").is_err());
         assert!(validate_endpoint("[::]:41641").is_err());
         assert!(validate_endpoint("example.duckdns.org:41641").is_err());
+    }
+
+    #[test]
+    fn invite_roles_need_sane_ports() {
+        use nexus_core::device::DeviceId;
+        let pc = DeviceId(1);
+        assert_eq!(check_invite_role(&Role::Owner), Ok(()));
+        assert_eq!(check_invite_role(&Role::guest([(pc, [25565])])), Ok(()));
+        for bad in [
+            Role::default(),
+            Role::guest([(pc, Vec::<u16>::new())]),
+            Role::guest([(pc, [0])]),
+            Role::guest([(pc, (1..=33).collect::<Vec<u16>>())]),
+        ] {
+            assert_eq!(
+                check_invite_role(&bad),
+                Err(ErrorCode::InvalidAccess),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ It needs an administrator terminal and `wintun.dll` (from
 ## Join a network (agent)
 
 `ArcadiaNexus.exe` joins the network through the
-coordinator with a one-time invite and keeps WireGuard tunnels to the
+coordinator with an invite code and keeps WireGuard tunnels to the
 other devices in sync. Each peer is reached directly over UDP when
 possible; when two devices cannot reach each other (both behind NAT),
 their already-encrypted traffic goes through the relay inside the
@@ -32,10 +32,31 @@ coordinator, on the same TCP port 8443. `status` shows `direct` or
 `relay` per peer:
 
 ```
-ArcadiaNexus.exe join --coordinator example.duckdns.org:8443 --fingerprint <sha256> --invite <token> --name Laptop
+ArcadiaNexus.exe join --code <nexus1:...> --name Laptop
 ArcadiaNexus.exe run      # administrator, wintun.dll next to the exe
 ArcadiaNexus.exe status
 ```
+
+## Invites
+
+An invite is one line of text, `nexus1:...`, to paste on the new device
+(chat, mail, anything). It carries the coordinator's address, the
+fingerprint of its certificate and a one-time token, with a checksum
+that catches copying mistakes; the role (your own device, or a guest
+with only the ports you choose) stays on the coordinator. It works once,
+within 24 hours. On the PC that runs the coordinator:
+
+```
+ArcadiaNexusCoord.exe invite --role owner
+ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565
+ArcadiaNexusCoord.exe invites                 # pending, and used/expired/revoked last week
+ArcadiaNexusCoord.exe invites revoke 3
+ArcadiaNexusCoord.exe devices remove 4        # it can no longer connect
+ArcadiaNexusCoord.exe address set example.duckdns.org:8443   # only without DuckDNS
+```
+
+The same is available to your own devices over the coordinator API.
+Details: [docs/ONBOARDING.md, section 4](docs/ONBOARDING.md#4-invites-and-trust).
 
 The device's private key and secret stay in
 `%ProgramData%\Arcadia Nexus\Agent` (`--data-dir` to change it), readable

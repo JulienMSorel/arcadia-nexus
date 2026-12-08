@@ -4,7 +4,7 @@
 use std::net::Ipv4Addr;
 
 use nexus_core::device::{DeviceId, GuestAccess, Role};
-use nexus_core::proto::DeviceRecord;
+use nexus_core::proto::{DeviceRecord, InviteInfo, InviteState};
 
 use std::time::Duration;
 
@@ -47,6 +47,138 @@ pub fn access_text(t: &Texts, role: &Role, devices: &[DeviceRecord]) -> String {
     }
 }
 
+/// Rows of cells as lines, every column but the last padded to line up.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let width = |col: usize| {
+        rows.iter()
+            .map(|r| r[col].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let widths: Vec<usize> = (0..N).map(width).collect();
+    rows.iter()
+        .map(|r| {
+            let mut line = String::new();
+            for (col, cell) in r.iter().enumerate() {
+                line.push_str(cell);
+                if col + 1 < N {
+                    let pad = widths[col] - cell.chars().count() + 2;
+                    line.push_str(&" ".repeat(pad));
+                }
+            }
+            line.trim_end().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn role_word(t: &Texts, role: &Role) -> String {
+    match role {
+        Role::Owner => t.t("coord.devices.owner"),
+        Role::Guest { .. } => t.t("coord.devices.guest"),
+    }
+}
+
+/// `2026-12-08 14:03 UTC`.
+pub fn utc_time(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60
+    )
+}
+
+/// "in 23 h", "in 5 min", "in less than a minute".
+pub fn until(t: &Texts, at: i64, now: i64) -> String {
+    let secs = at.saturating_sub(now).max(0) as u64;
+    let n = |v: u64| v.to_string();
+    match secs {
+        0..=59 => t.t("coord.time.in_now"),
+        60..=3599 => t.tf("coord.time.in_minutes", &[("n", &n(secs / 60))]),
+        _ => t.tf("coord.time.in_hours", &[("n", &n(secs / 3600))]),
+    }
+}
+
+/// The expiry line of a new invite: when (UTC) and how long from now.
+pub fn invite_expiry_line(t: &Texts, expires_at: i64, now: i64) -> String {
+    t.tf(
+        "coord.invite.expires",
+        &[
+            ("when", &utc_time(expires_at)),
+            ("in", &until(t, expires_at, now)),
+        ],
+    )
+}
+
+/// Where an invite stands, in words.
+fn invite_state_text(t: &Texts, invite: &InviteInfo, now: i64) -> String {
+    match invite.state {
+        InviteState::Pending => t.tf(
+            "coord.invites.pending",
+            &[("in", &until(t, invite.expires_at, now))],
+        ),
+        InviteState::Used => {
+            let name = match (&invite.used_by_name, invite.used_by) {
+                (Some(name), Some(id)) => format!("{name} #{id}"),
+                _ => t.t("coord.invites.removed_device"),
+            };
+            let when = invite
+                .used_at
+                .map_or_else(String::new, |at| ago(t, at, now));
+            t.tf("coord.invites.used", &[("name", &name), ("when", &when)])
+        }
+        InviteState::Expired => t.tf(
+            "coord.invites.expired",
+            &[("when", &ago(t, invite.expires_at, now))],
+        ),
+        InviteState::Revoked => t.tf(
+            "coord.invites.revoked_state",
+            &[("when", &ago(t, invite.revoked_at.unwrap_or(now), now))],
+        ),
+        InviteState::Unknown => "?".into(),
+    }
+}
+
+/// The `invites` table: id, role, access, state. A hint when there are
+/// none.
+pub fn invites_table(
+    t: &Texts,
+    invites: &[InviteInfo],
+    devices: &[DeviceRecord],
+    now: i64,
+) -> String {
+    if invites.is_empty() {
+        return t.t("coord.invites.none");
+    }
+    let mut rows = vec![[
+        t.t("coord.devices.col_id"),
+        t.t("coord.devices.col_role"),
+        t.t("coord.devices.col_access"),
+        t.t("coord.invites.col_state"),
+    ]];
+    for invite in invites {
+        rows.push([
+            invite.id.to_string(),
+            role_word(t, &invite.role),
+            access_text(t, &invite.role, devices),
+            invite_state_text(t, invite, now),
+        ]);
+    }
+    table(&rows)
+}
+
 /// The `devices` table: id, name, virtual IP, role, access; columns padded
 /// to line up. A hint when there are no devices yet.
 pub fn devices_table(t: &Texts, devices: &[DeviceRecord]) -> String {
@@ -61,39 +193,15 @@ pub fn devices_table(t: &Texts, devices: &[DeviceRecord]) -> String {
         t.t("coord.devices.col_access"),
     ]];
     for d in devices {
-        let role = match d.role {
-            Role::Owner => t.t("coord.devices.owner"),
-            Role::Guest { .. } => t.t("coord.devices.guest"),
-        };
         rows.push([
             d.device_id.to_string(),
             d.name.clone(),
             d.virtual_ip.to_string(),
-            role,
+            role_word(t, &d.role),
             access_text(t, &d.role, devices),
         ]);
     }
-    let width = |col: usize| {
-        rows.iter()
-            .map(|r| r[col].chars().count())
-            .max()
-            .unwrap_or(0)
-    };
-    let widths: Vec<usize> = (0..4).map(width).collect();
-    rows.iter()
-        .map(|r| {
-            let mut line = String::new();
-            for (col, cell) in r.iter().enumerate() {
-                line.push_str(cell);
-                if col < 4 {
-                    let pad = widths[col] - cell.chars().count() + 2;
-                    line.push_str(&" ".repeat(pad));
-                }
-            }
-            line.trim_end().to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    table(&rows)
 }
 
 /// The lines a guest invite prints before its token: which owner devices
@@ -445,6 +553,70 @@ mod tests {
     }
 
     const NOW: i64 = 1_700_000_000;
+
+    #[test]
+    fn utc_times_and_countdowns() {
+        assert_eq!(utc_time(0), "1970-01-01 00:00 UTC");
+        assert_eq!(utc_time(951_782_400), "2000-02-29 00:00 UTC");
+        assert_eq!(utc_time(1_796_601_600 + 50_580), "2026-12-07 14:03 UTC");
+        assert_eq!(utc_time(1_798_761_599), "2026-12-31 23:59 UTC");
+        let en = Texts::new(Lang::En);
+        assert_eq!(until(&en, NOW + 86_400, NOW), "in 24 h");
+        assert_eq!(until(&en, NOW + 300, NOW), "in 5 min");
+        assert_eq!(until(&en, NOW - 5, NOW), until(&en, NOW + 30, NOW));
+        let line = invite_expiry_line(&en, NOW + 86_400, NOW);
+        assert!(
+            line.contains("2023-11-15 22:13 UTC") && line.contains("24 h"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn invites_table_shows_state_role_and_access() {
+        let net = network();
+        let invite = |id: u64, role: Role, state: InviteState| InviteInfo {
+            id,
+            role,
+            state,
+            created_at: NOW - 3600,
+            expires_at: NOW + 82_800,
+            used_at: Some(NOW - 600),
+            used_by: Some(DeviceId(3)),
+            used_by_name: Some("Friend".into()),
+            revoked_at: Some(NOW - 120),
+        };
+        let list = [
+            invite(1, Role::Owner, InviteState::Pending),
+            invite(2, Role::guest([(DeviceId(1), [25565])]), InviteState::Used),
+            invite(3, Role::Owner, InviteState::Revoked),
+            InviteInfo {
+                used_by: None,
+                used_by_name: None,
+                ..invite(4, Role::Owner, InviteState::Used)
+            },
+            InviteInfo {
+                expires_at: NOW - 7200,
+                ..invite(5, Role::Owner, InviteState::Expired)
+            },
+        ];
+        let en = Texts::new(Lang::En);
+        let text = invites_table(&en, &list, &net, NOW);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 6, "{text}");
+        assert!(lines[1].contains("in 23 h"), "{text}");
+        assert!(
+            lines[2].contains("PC #1: 25565") && lines[2].contains("Friend #3"),
+            "{text}"
+        );
+        assert!(lines[3].contains("2 min ago"), "{text}");
+        assert!(lines[5].contains("2 h ago"), "{text}");
+        for lang in [Lang::En, Lang::Es] {
+            let t = Texts::new(lang);
+            let text = invites_table(&t, &list, &net, NOW);
+            assert!(!text.contains('{') && !text.contains("coord."), "{text}");
+            assert_eq!(invites_table(&t, &[], &net, NOW), t.t("coord.invites.none"));
+        }
+    }
 
     fn full_status() -> ServerStatus {
         use nexus_core::proto::server::{DuckDnsStatus, PortCheck};

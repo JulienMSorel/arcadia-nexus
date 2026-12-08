@@ -4,7 +4,12 @@
 //! ArcadiaNexusCoord.exe serve  [--listen 0.0.0.0:8443 | --port 8443] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe invite --role owner [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe invite --role guest --device ID --ports 25565[,25566] [--device ID --ports ...] [--data-dir DIR] [--lang en|es]
-//! ArcadiaNexusCoord.exe devices [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe invites [list] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe invites revoke ID [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe devices [list] [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe devices remove ID [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe address [show] | clear [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe address set HOST:PORT [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe fingerprint [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe status [--check] [--port 8443] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe duckdns set --domain NAME[,NAME2] --token TOKEN [--data-dir DIR] [--lang en|es]
@@ -24,7 +29,7 @@ use std::path::{Path, PathBuf};
 use nexus_core::device::{DeviceId, Role};
 
 use crate::i18n::Lang;
-use crate::{api, duckdns};
+use crate::{api, duckdns, settings};
 
 /// Default TCP port of the API.
 pub const DEFAULT_PORT: u16 = 8443;
@@ -54,8 +59,35 @@ pub enum Command {
         common: Common,
         role: Role,
     },
+    /// Lists pending invites and the recent history (never tokens).
+    Invites {
+        common: Common,
+    },
+    /// Revokes an unused invite: its code stops working.
+    InviteRevoke {
+        common: Common,
+        id: u64,
+    },
     /// Lists the registered devices (id, name, virtual IP, role, access).
     Devices {
+        common: Common,
+    },
+    /// Removes a device from the network.
+    DeviceRemove {
+        common: Common,
+        id: DeviceId,
+    },
+    /// Shows the address invite codes carry and where it comes from.
+    AddressShow {
+        common: Common,
+    },
+    /// Sets `public_address` (normalised `host:port`).
+    AddressSet {
+        common: Common,
+        address: String,
+    },
+    /// Clears `public_address` (back to the DuckDNS name).
+    AddressClear {
         common: Common,
     },
     Fingerprint {
@@ -130,10 +162,45 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
     };
     let mut cmd = cmd.as_str();
     let mut rest = rest;
+    // The value right after `invites revoke`, `devices remove`, `address set`.
+    let mut positional: Option<String> = None;
     match cmd {
         "help" | "--help" | "-h" | "/?" => return Ok(Command::Help),
         "version" | "--version" | "-V" => return Ok(Command::Version),
-        "serve" | "invite" | "devices" | "fingerprint" | "status" => {}
+        "serve" | "invite" | "fingerprint" | "status" => {}
+        "invites" | "devices" | "address" => {
+            let action = rest.first().filter(|a| !a.starts_with("--"));
+            let (full, needs) = match (cmd, action.map(String::as_str)) {
+                ("invites", None | Some("list")) => ("invites list", None),
+                ("invites", Some("revoke")) => {
+                    ("invites revoke", Some("coord.cli.missing_invite_id"))
+                }
+                ("devices", None | Some("list")) => ("devices", None),
+                ("devices", Some("remove")) => {
+                    ("devices remove", Some("coord.cli.missing_device_id"))
+                }
+                ("address", Some("set")) => ("address set", Some("coord.cli.missing_address")),
+                ("address", Some("clear")) => ("address clear", None),
+                (_, Some(other)) if cmd != "address" || other != "show" => {
+                    return Err(err("coord.cli.bad_action", format!("{cmd} {other}")))
+                }
+                // `address` or `address show`.
+                _ => ("address show", None),
+            };
+            cmd = full;
+            if action.is_some() {
+                rest = &rest[1..];
+            }
+            if let Some(missing) = needs {
+                match rest.split_first() {
+                    Some((value, after)) if !value.starts_with("--") => {
+                        positional = Some(value.trim().to_string());
+                        rest = after;
+                    }
+                    _ => return Err(err(missing, "")),
+                }
+            }
+        }
         "duckdns" => {
             let (sub, after) = rest
                 .split_first()
@@ -276,6 +343,28 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
             Ok(Command::Invite { common, role })
         }
         "devices" => Ok(Command::Devices { common }),
+        "invites list" => Ok(Command::Invites { common }),
+        "invites revoke" => {
+            let value = positional.unwrap_or_default();
+            let id = value.parse().map_err(|_| err("coord.cli.bad_id", &value))?;
+            Ok(Command::InviteRevoke { common, id })
+        }
+        "devices remove" => {
+            let value = positional.unwrap_or_default();
+            let id = value.parse().map_err(|_| err("coord.cli.bad_id", &value))?;
+            Ok(Command::DeviceRemove {
+                common,
+                id: DeviceId(id),
+            })
+        }
+        "address show" => Ok(Command::AddressShow { common }),
+        "address clear" => Ok(Command::AddressClear { common }),
+        "address set" => {
+            let value = positional.unwrap_or_default();
+            let address = settings::normalize_address(&value)
+                .ok_or_else(|| err("coord.cli.bad_address", &value))?;
+            Ok(Command::AddressSet { common, address })
+        }
         "status" => Ok(Command::Status {
             common,
             check,
@@ -569,6 +658,100 @@ mod tests {
         assert_eq!(
             parse(&args("status --listen 1.2.3.4:1")).unwrap_err().key,
             "coord.cli.unknown_flag"
+        );
+    }
+
+    #[test]
+    fn invite_device_and_address_management() {
+        let common = Common::default();
+        assert_eq!(
+            parse(&args("invites")).unwrap(),
+            Command::Invites {
+                common: common.clone()
+            }
+        );
+        assert_eq!(
+            parse(&args("invites list --lang es")).unwrap(),
+            Command::Invites {
+                common: Common {
+                    data_dir: None,
+                    lang: Some(Lang::Es)
+                }
+            }
+        );
+        assert_eq!(
+            parse(&args("invites revoke 7")).unwrap(),
+            Command::InviteRevoke {
+                common: common.clone(),
+                id: 7
+            }
+        );
+        assert_eq!(
+            parse(&args("devices list")).unwrap(),
+            Command::Devices {
+                common: common.clone()
+            }
+        );
+        assert_eq!(
+            parse(&args("devices remove 3 --data-dir D:\\x")).unwrap(),
+            Command::DeviceRemove {
+                common: Common {
+                    data_dir: Some(PathBuf::from("D:\\x")),
+                    lang: None
+                },
+                id: DeviceId(3)
+            }
+        );
+        assert_eq!(
+            parse(&args("address")).unwrap(),
+            Command::AddressShow {
+                common: common.clone()
+            }
+        );
+        assert_eq!(
+            parse(&args("address show")).unwrap(),
+            Command::AddressShow {
+                common: common.clone()
+            }
+        );
+        assert_eq!(
+            parse(&args("address clear")).unwrap(),
+            Command::AddressClear {
+                common: common.clone()
+            }
+        );
+        assert_eq!(
+            parse(&args("address set Example.DuckDNS.org:443")).unwrap(),
+            Command::AddressSet {
+                common,
+                address: "example.duckdns.org:443".into()
+            }
+        );
+        let key = |s: &str| parse(&args(s)).unwrap_err().key;
+        assert_eq!(key("invites revoke"), "coord.cli.missing_invite_id");
+        assert_eq!(
+            key("invites revoke --lang es"),
+            "coord.cli.missing_invite_id"
+        );
+        assert_eq!(key("invites revoke x"), "coord.cli.bad_id");
+        assert_eq!(key("invites delete 1"), "coord.cli.bad_action");
+        assert_eq!(key("devices remove"), "coord.cli.missing_device_id");
+        assert_eq!(key("devices remove -1"), "coord.cli.bad_id");
+        assert_eq!(key("devices rename 1"), "coord.cli.bad_action");
+        assert_eq!(key("address set"), "coord.cli.missing_address");
+        assert_eq!(
+            key("address set example.duckdns.org"),
+            "coord.cli.bad_address"
+        );
+        assert_eq!(key("address set 2001:db8::1:8443"), "coord.cli.bad_address");
+        assert_eq!(key("address set a:1 b"), "coord.cli.unknown_flag");
+        assert_eq!(
+            key("invites revoke 1 --role owner"),
+            "coord.cli.unknown_flag"
+        );
+        assert_eq!(
+            parse(&args("address update")).unwrap_err().value,
+            "address update"
         );
     }
 

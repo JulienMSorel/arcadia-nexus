@@ -8,4 +8,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-nexus-core.workspace = true
+# Licences: serde_json MIT OR Apache-2.0 (already in the tree). The status
+# JSON is mapped by hand from `serde_json::Value`, so no serde derive.
+serde_json = "1"

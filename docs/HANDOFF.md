@@ -1,4 +1,4 @@
-# Handoff: where the project stands (2026-12-04)
+# Handoff: where the project stands (2026-12-07)
 
 Read this before starting any work, and update it when you finish one.
 
@@ -82,6 +82,29 @@ Read this before starting any work, and update it when you finish one.
   the coordinator's peers list limits what a guest sees, so a joined guest
   could reach any port on the PC. Invite no friends before P2-01 is
   merged.
+- **P2-03 merged** (PR #16, 2026-12-07): `nexus_ports::ping` asks a
+  Minecraft Java server for its status (Server List Ping): version, players,
+  plain-text MOTD, mod loader (NeoForge/Forge from explicit markers only).
+  Blocking, 3 s connect timeout and one 3 s deadline. Example:
+  `cargo run -p nexus-ports --example mcstatus -- 127.0.0.1:25565`.
+  **Untested:** a real server (Greg's NeoForge 1.21.1); no SRV lookup.
+- **P2-02 merged** (PR #17, 2026-12-07): invite codes `nexus1:...`
+  (address, certificate fingerprint, one-time token, CRC-32) in
+  `nexus_core::invite`; invites expire after 24 h.
+  - Owner-only API: `POST/GET /v1/invites`, `DELETE /v1/invites/{id}`,
+    `DELETE /v1/devices/{id}`. Coordinator CLI: `invites [list|revoke]`,
+    `devices [list|remove]`, `address [show|set|clear]`.
+  - The DB migrates v3 → v4 on start; `coordinator.toml` gains
+    `public_address` (defaults_version 2). Codes carry `public_address`,
+    else the DuckDNS name and the API port.
+  - App: `ArcadiaNexus.exe join --code <code> [--name N]`; on the PC that
+    runs the coordinator add `--coordinator 127.0.0.1:8443`.
+  - A CLI `devices remove` closes the device's relay connection only within
+    about 30 s (the API closes it at once); its secret stops at once.
+  - **Untested:** a real join with a code from outside, and codes pasted
+    through chat apps. The window does not use the invite API yet (P2-04).
+- Phase 2 mockups (P2-00) are on the canvas artifact "Maquetas de Arcadia
+  Nexus" (row "Fase 2"), waiting for Greg's approval before P2-04/P2-05.
 - Open point for P2-05: embedding `wintun.dll` in the exe uses Wintun's
   prebuilt-binaries licence (redistribution of the unmodified DLL), which
   is not on CLAUDE.md's list. Ask Greg before P2-05 starts.
