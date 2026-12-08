@@ -55,7 +55,8 @@ ArcadiaNexusCoord.exe devices remove 4        # it can no longer connect
 ArcadiaNexusCoord.exe address set example.duckdns.org:8443   # only without DuckDNS
 ```
 
-The same is available to your own devices over the coordinator API.
+The same is available to your own devices over the coordinator API and
+in the window's Invites screen (below).
 Details: [docs/ONBOARDING.md, section 4](docs/ONBOARDING.md#4-invites-and-trust).
 
 The device's private key and secret stay in
@@ -71,7 +72,11 @@ two devices away from home through the relay:
 guests with their virtual IP, path (direct or relay) and latency or last
 seen, a detail panel with "Copy IP", and Settings with three themes
 (Oro arcano, Grafito, Claro) and the language, remembered for your
-Windows user. Closing the window hides it to the tray icon. The network
+Windows user. On your own devices, Invites lists pending invites (with
+the time left and "Revoke") and invited people ("Remove"), and makes a
+new code for a friend (only the ports you tick, Minecraft 25565 ready)
+or for another device of yours, with "Copy code"; the code is shown
+only there, once. Closing the window hides it to the tray icon. The network
 itself runs as a Windows service:
 
 ```
@@ -81,7 +86,9 @@ ArcadiaNexus.exe service start     # also: stop, uninstall
 
 The service runs the same agent as `run` and writes `status.json`
 (public data only) for the window. Details:
-[docs/ONBOARDING.md, section 6.4](docs/ONBOARDING.md#64-window-tray-icon-and-service-p1-07).
+[docs/ONBOARDING.md, section 6.4](docs/ONBOARDING.md#64-window-tray-icon-and-service-p1-07);
+trying the Invites screen:
+[section 6.6](docs/ONBOARDING.md#66-invites-screen-in-the-window-p2-04).
 
 ## DuckDNS name and outside port check
 
