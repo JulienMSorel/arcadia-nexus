@@ -19,6 +19,15 @@
   Order: fmt --check, clippy -D warnings, test, build. Nothing is deployed
   if any step fails (exit code 1). Superseded binaries move to Out\Old\<time>.
   A summary is printed and written to Out\BUILD-INFO.txt.
+
+  wintun.dll (optional): set NEXUS_WINTUN_DLL to the official amd64
+  wintun.dll (wintun\bin\amd64\wintun.dll from the zip on wintun.net) to
+  embed it in ArcadiaNexus.exe for the friend installer. Before building,
+  this script checks its Authenticode signature (Valid, signed by
+  "WireGuard LLC") and that it is an amd64 PE file, and stops otherwise.
+  Its SHA-256 goes into the summary and BUILD-INFO.txt. Without the
+  variable the exe has no embedded DLL and uses a wintun.dll next to it.
+  The DLL is never committed and nothing is downloaded.
 #>
 param(
   [string]$Root = '',
@@ -39,6 +48,39 @@ if ($env:Path -notmatch [regex]::Escape($cargoBin)) { $env:Path = "$cargoBin;$en
 $started = Get-Date
 $steps = New-Object System.Collections.ArrayList
 $failed = $false
+
+# Optional embedded wintun.dll (see the help above): check it before cargo
+# sees it; build.rs embeds it only when the variable is set.
+$wintunInfo = 'not embedded (NEXUS_WINTUN_DLL not set)'
+if ($env:NEXUS_WINTUN_DLL) {
+  $dll = $env:NEXUS_WINTUN_DLL
+  function Stop-Wintun([string]$Why) {
+    Write-Host "NEXUS_WINTUN_DLL ($dll): $Why" -ForegroundColor Red
+    Write-Host 'Use the official amd64 wintun.dll from https://www.wintun.net/ (wintun\bin\amd64\wintun.dll), or clear the variable to build without it.' -ForegroundColor Red
+    exit 1
+  }
+  if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { Stop-Wintun 'the file does not exist.' }
+  $dll = (Resolve-Path -LiteralPath $dll).Path
+  $sig = Get-AuthenticodeSignature -LiteralPath $dll
+  if ($sig.Status -ne 'Valid') { Stop-Wintun "the signature is not valid ($($sig.Status))." }
+  if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'WireGuard LLC') {
+    Stop-Wintun "it is not signed by WireGuard LLC (signer: $($sig.SignerCertificate.Subject))."
+  }
+  $bytes = [System.IO.File]::ReadAllBytes($dll)
+  $isAmd64 = $false
+  if ($bytes.Length -gt 0x40 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) {
+    $pe = [System.BitConverter]::ToInt32($bytes, 0x3C)
+    if ($pe -gt 0 -and $pe + 6 -le $bytes.Length -and
+        $bytes[$pe] -eq 0x50 -and $bytes[$pe + 1] -eq 0x45 -and $bytes[$pe + 2] -eq 0 -and $bytes[$pe + 3] -eq 0) {
+      $isAmd64 = ([System.BitConverter]::ToUInt16($bytes, $pe + 4) -eq 0x8664)
+    }
+  }
+  if (-not $isAmd64) { Stop-Wintun 'it is not an amd64 (x64) DLL.' }
+  $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLower()
+  $env:NEXUS_WINTUN_DLL = $dll
+  $wintunInfo = "embedded $dll (SHA-256 $hash)"
+  Write-Host "wintun.dll: $wintunInfo" -ForegroundColor Cyan
+}
 
 function Step([string]$Name, [scriptblock]$Body) {
   if ($script:failed) { [void]$script:steps.Add("$Name : skipped"); return }
@@ -113,7 +155,8 @@ $lines = @(
   "Date:    $($started.ToString('yyyy-MM-dd HH:mm:ss'))  (${total}s)",
   "Branch:  $branch",
   "Commit:  $commit",
-  "Checkout: $Root"
+  "Checkout: $Root",
+  "Wintun:  $wintunInfo"
 ) + ($steps | ForEach-Object { "  $_" })
 if ($NoDeploy) { $lines += 'Deploy:  skipped (-NoDeploy)' }
 elseif ($failed) { $lines += 'Deploy:  nothing deployed' }

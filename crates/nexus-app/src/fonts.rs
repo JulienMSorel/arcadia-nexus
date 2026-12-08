@@ -204,6 +204,8 @@ mod tests {
                     "invites.",
                     "tray.",
                     "service.",
+                    "join.",
+                    "uninstall.",
                 ];
                 if window.iter().any(|p| key.starts_with(p)) {
                     text.push_str(&value);

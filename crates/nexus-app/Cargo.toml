@@ -14,14 +14,17 @@ build = "build.rs"
 # so egui's default fonts (Ubuntu Font Licence) are not built in: the window
 # uses only the bundled theme fonts in assets/fonts, SIL OFL 1.1), tray-icon and muda
 # MIT OR Apache-2.0, windows-service MIT OR Apache-2.0, windows-sys
-# MIT OR Apache-2.0. The network stack comes with nexus-net (see its
-# Cargo.toml).
+# MIT OR Apache-2.0, sha2 MIT OR Apache-2.0 (already used by nexus-coord;
+# checks the embedded wintun.dll). The network stack comes with nexus-net
+# (see its Cargo.toml). The official wintun.dll may be embedded at build
+# time from NEXUS_WINTUN_DLL (CLAUDE.md exception; see build.rs).
 [dependencies]
 nexus-core.workspace = true
 nexus-net = { path = "../nexus-net" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "glow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 sys-locale = "0.3"
 toml = "1.0.7"
 
@@ -31,10 +34,16 @@ windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"

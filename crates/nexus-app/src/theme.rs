@@ -364,6 +364,10 @@ impl Theme {
             ("link", self.accent_text, self.surface),
             ("link on background", self.accent_text, self.bg),
             ("tooltip", self.text, self.surface),
+            // The "Join a network" window (P2-05).
+            ("valid invite code line", self.ok, self.bg),
+            ("text in a field", self.text, self.title_bar),
+            ("field label and hint", self.text_muted, self.bg),
             ("revoke and remove buttons", self.danger, self.surface),
             (
                 "revoke and remove buttons hovered",

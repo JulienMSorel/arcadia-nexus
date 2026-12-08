@@ -395,7 +395,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 
 /// Leaves `path` readable only by this user, Administrators and SYSTEM.
 #[cfg(windows)]
-fn restrict_access(path: &Path) -> Result<(), String> {
+pub(crate) fn restrict_access(path: &Path) -> Result<(), String> {
     let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
         (Ok(domain), Ok(name)) if !domain.is_empty() => format!("{domain}\\{name}"),
         (_, Ok(name)) => name,
@@ -434,7 +434,7 @@ fn allow_users_to_read(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn restrict_access(path: &Path) -> Result<(), String> {
+pub(crate) fn restrict_access(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| e.to_string())

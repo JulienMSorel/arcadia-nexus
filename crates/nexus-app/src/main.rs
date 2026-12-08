@@ -6,6 +6,9 @@
 //! - `join`, `run`, `status`: the agent on the command line (P1-04).
 //! - `service install|uninstall|start|stop`: the Windows service that runs
 //!   the same agent loop as `run`, as SYSTEM ([`service`]).
+//! - No arguments on a PC without a device: the "Join a network" window
+//!   that installs the app for a friend; `install-elevated` and
+//!   `uninstall-elevated` are its elevated steps ([`install`], P2-05).
 //!
 //! Pure modules: [`cli`], [`i18n`], [`console`], [`theme`], [`status`],
 //! [`view`], the text side of [`store`] and [`service`]. This file is the
@@ -17,6 +20,7 @@ mod fonts;
 mod gui;
 mod i18n;
 mod icons;
+mod install;
 mod invite_worker;
 mod invites_view;
 #[cfg(windows)]
@@ -48,6 +52,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env = Env::read();
 
+    // The friend installer's elevated steps (started by the app itself).
+    if let Some(internal) = install::parse_internal(&args) {
+        return install::exec::run_internal(&env, internal);
+    }
+
     let command = match cli::parse(&args) {
         Ok(c) => c,
         Err(e) => {
@@ -70,7 +79,7 @@ fn main() -> ExitCode {
             println!("{}", nexus_core::version());
             return ExitCode::SUCCESS;
         }
-        Command::Window { common } => return run_window(&env, common),
+        Command::Window { common } => return run_window(&env, common, args.is_empty()),
         Command::Join(join) => {
             let t = env.texts(join.common.lang, "");
             let r = run_join(&t, join);
@@ -179,7 +188,7 @@ fn print_data_dir(t: &Texts, data: &DataDir) {
 
 // ------------------------------------------------------------------ window
 
-fn run_window(env: &Env, common: &Common) -> ExitCode {
+fn run_window(env: &Env, common: &Common, no_args: bool) -> ExitCode {
     let data = data_dir(common);
     let app_data = std::env::var_os("APPDATA").map(PathBuf::from);
     let prefs = Prefs {
@@ -187,6 +196,11 @@ fn run_window(env: &Env, common: &Common) -> ExitCode {
     };
     let config = prefs.load();
     let lang = env.lang(common.lang, &config.language);
+
+    // First run of the downloaded exe: "Join a network" (P2-05).
+    if let Some(code) = install::exec::first_run(no_args, &data, lang, &config) {
+        return code;
+    }
 
     #[cfg(windows)]
     {
@@ -301,22 +315,50 @@ pub(crate) fn service_stopping() {
 fn run_join(t: &Texts, join: &Join) -> Result<(), Failure> {
     let data = data_dir(&join.common);
     print_data_dir(t, &data);
-    if let Some(device) = data
-        .load_device()
-        .map_err(|e| console::store_error(t, &e))?
-    {
-        return Err(t.tf(
+    let joined =
+        join_device(t, join, &data, &mut |line| println!("{line}")).map_err(|e| match e {
+            JoinError::Coord(e) => console::coord_error(t, &e),
+            JoinError::Other(detail) => detail,
+        })?;
+    println!(
+        "{}",
+        t.tf(
+            "agent.join.done",
+            &[("name", &joined.0), ("ip", &joined.1.to_string())]
+        )
+    );
+    println!("{}", t.t("agent.join.next"));
+    Ok(())
+}
+
+/// Why [`join_device`] failed: the coordinator's answer (the installer
+/// turns it into its own sentences), or a sentence.
+pub(crate) enum JoinError {
+    Coord(nexus_net::CoordError),
+    Other(Failure),
+}
+
+/// `join`: registers this device with the invite and writes the data
+/// folder (`device.toml` limited to this user, Administrators and
+/// SYSTEM). Progress lines go to `say`. Shared by `join --code` and the
+/// friend installer ([`install`]). Returns the name and virtual IP.
+pub(crate) fn join_device(
+    t: &Texts,
+    join: &Join,
+    data: &DataDir,
+    say: &mut dyn FnMut(String),
+) -> Result<(String, Ipv4Addr), JoinError> {
+    let store = |e: store::StoreError| JoinError::Other(console::store_error(t, &e));
+    if let Some(device) = data.load_device().map_err(store)? {
+        return Err(JoinError::Other(t.tf(
             "agent.join.already",
             &[("ip", &device.virtual_ip.to_string())],
-        ));
+        )));
     }
 
     // The config first: it also proves the folder is writable before the
     // one-time invite is spent.
-    let mut config = data
-        .load_config()
-        .map_err(|e| console::store_error(t, &e))?
-        .unwrap_or_default();
+    let mut config = data.load_config().map_err(store)?.unwrap_or_default();
     let computer = std::env::var("COMPUTERNAME").ok();
     let name = cli::device_name(join.name.as_deref(), computer.as_deref());
     config.coordinator = join.coordinator.clone();
@@ -328,18 +370,14 @@ fn run_join(t: &Texts, join: &Join) -> Result<(), Failure> {
     if let Some(advertise) = &join.advertise {
         config.advertised_endpoint = advertise.clone();
     }
-    data.save_config(&config)
-        .map_err(|e| console::store_error(t, &e))?;
+    data.save_config(&config).map_err(store)?;
 
-    println!(
-        "{}",
-        t.tf(
-            "agent.join.registering",
-            &[("coordinator", &join.coordinator)]
-        )
-    );
-    let client = CoordClient::new(&join.coordinator, &join.fingerprint)
-        .map_err(|e| console::coord_error(t, &e))?;
+    say(t.tf(
+        "agent.join.registering",
+        &[("coordinator", &join.coordinator)],
+    ));
+    let client =
+        CoordClient::new(&join.coordinator, &join.fingerprint).map_err(JoinError::Coord)?;
     let private_key = PrivateKey::generate();
     let registration = agent::join(
         &client,
@@ -347,37 +385,23 @@ fn run_join(t: &Texts, join: &Join) -> Result<(), Failure> {
         &private_key.public_key(),
         &name,
     )
-    .map_err(|e| console::coord_error(t, &e))?;
+    .map_err(JoinError::Coord)?;
     let identity = Identity {
         device_id: registration.device_id,
         virtual_ip: registration.virtual_ip,
         private_key,
         secret: registration.secret,
     };
-    if let Some(warning) = data
-        .save_device(&identity)
-        .map_err(|e| console::store_error(t, &e))?
-    {
-        eprintln!(
-            "{}",
-            t.tf(
-                "agent.join.acl_warning",
-                &[
-                    ("path", &data.device_path().display().to_string()),
-                    ("detail", &warning)
-                ]
-            )
-        );
+    if let Some(warning) = data.save_device(&identity).map_err(store)? {
+        say(t.tf(
+            "agent.join.acl_warning",
+            &[
+                ("path", &data.device_path().display().to_string()),
+                ("detail", &warning),
+            ],
+        ));
     }
-    println!(
-        "{}",
-        t.tf(
-            "agent.join.done",
-            &[("name", &name), ("ip", &identity.virtual_ip.to_string())]
-        )
-    );
-    println!("{}", t.t("agent.join.next"));
-    Ok(())
+    Ok((name, identity.virtual_ip))
 }
 
 /// Loads the config and the identity, or explains that `join` comes first.

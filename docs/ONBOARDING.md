@@ -112,7 +112,7 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-files` | lib | shared folder list, browse/download/upload with resume |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
-| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4) |
+| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
@@ -476,7 +476,7 @@ thread), `transport` (sends an engine `Output` over UDP or the relay),
 socket, relay inbound, timer, agent thread). Keys are
 `nexus_core::identity` keys.
 `nexus-app` modules: `cli`, `i18n` (`agent.*`, `app.*`, `nav.*`,
-`settings.*`, `theme.*`, `devices.*`, `invites.*`, `tray.*`, `service.*` keys embedded
+`settings.*`, `theme.*`, `devices.*`, `invites.*`, `tray.*`, `service.*`, `join.*`, `uninstall.*` keys embedded
 with `include_str!`), `console` (every printed sentence), `store` (data
 folder, `status.json`, window settings), `main` (glue); the window's
 modules are listed in the next section.
@@ -556,7 +556,8 @@ gets the answers; after the PC's access for the guest is removed,
 ### `nexus-app` window, tray icon and service (P1-07)
 
 ```
-ArcadiaNexus.exe                    # the window (also: ArcadiaNexus.exe window [--data-dir DIR] [--lang en|es])
+ArcadiaNexus.exe                    # the window; on a PC without a device, "Join a network" (P2-05, below)
+ArcadiaNexus.exe window [--data-dir DIR] [--lang en|es]   # always the normal window
 ArcadiaNexus.exe service install    # administrator; registers it (starts with Windows)
 ArcadiaNexus.exe service start|stop|uninstall   # administrator
 ```
@@ -700,6 +701,107 @@ showing in `Debug`. Not covered by tests: the window itself, the tray
 and the service under Windows (section 6.4), the Invites screen against
 a real network (section 6.6).
 
+### `nexus-app` friend installer (P2-05)
+
+One `ArcadiaNexus.exe` that a friend downloads, runs, pastes an invite
+code into, and is joined, with a single administrator prompt.
+
+- **First run** (`install::decide`, pure): started with no arguments at
+  all, the exe looks at the data folder (`device.toml` exists?),
+  `%ProgramFiles%\Arcadia Nexus\ArcadiaNexus.exe` and the service:
+
+  | This PC | Opens |
+  |---------|-------|
+  | any arguments, or this is the installed copy | the normal window (or the command) |
+  | no device | "Join a network" (mockup `Unirme`, 560 x 660) |
+  | device + installed copy, this file not newer | starts the installed copy |
+  | device + installed copy, this file newer (`version` of the installed copy, compared part by part) | "Update Arcadia Nexus": Update / Open the installed app |
+  | device, nothing installed, no service | "Install Arcadia Nexus" (after an uninstall that kept the data): Install / Open without installing |
+  | device, nothing installed, a service (Greg's deploy folder) | the normal window |
+
+  `ArcadiaNexus.exe window` always opens the normal window.
+- **The window**: the code field checks the code as it is typed
+  (`nexus_core::invite`): "Valid code · network at <host>" with a green
+  border, or what is wrong (not a code, other version, cut off, extra
+  characters, damaged); the code is never echoed or logged. "Name of this
+  computer" starts with the computer name and follows `join --name`'s
+  rule (1 to 64 characters, no control characters). The note says that
+  Windows asks for administrator permission once and what to pick on
+  SmartScreen. Uses the user's theme (default Oro arcano) and language.
+- **Handover**: "Join and install" writes the code and the name to
+  `%TEMP%\ArcadiaNexus-join-<pid>-<n>.toml`: created empty, limited with
+  `icacls` to this user, Administrators and SYSTEM (`store::restrict_access`,
+  as `device.toml`), then filled. An empty
+  `%TEMP%\ArcadiaNexus-result-<pid>-<n>.json` receives the progress. The
+  exe starts itself elevated (`ShellExecuteExW`, verb `runas`, hidden) as
+  `ArcadiaNexus.exe install-elevated --handover <file> --result <file>
+  --lang es`: the code is never on a command line. The elevated step
+  reads and deletes the handover file first; the window deletes both
+  files when the step ends, and the handover file at once when the
+  prompt is refused (nothing is left behind). The elevated step only
+  touches files named like these.
+- **Install plan** (`install::install_plan`, pure; every step can be
+  repeated, so "Try again" continues where it stopped):
+  1. no `wintun.dll` anywhere (not embedded, none next to the exe, none
+     installed): stop before joining, "this copy was built without
+     wintun.dll";
+  2. join with the code: the same function as `join --code`
+     (`main::join_device`), same data folder
+     (`%ProgramData%\Arcadia Nexus\Agent`) and ACLs; skipped when the
+     device exists. A refused invite removes a data folder this step
+     created;
+  3. stop the service if it runs (updates);
+  4. copy the exe to `%ProgramFiles%\Arcadia Nexus\ArcadiaNexus.exe` (an
+     exe in use is renamed to `ArcadiaNexus.exe.old`, deleted at the next
+     restart);
+  5. `wintun.dll` next to it: the embedded bytes written unchanged and
+     their SHA-256 checked against the one recorded at build time (an
+     identical file is kept), or a `wintun.dll` found next to the
+     downloaded exe copied;
+  6. `ArcadiaNexus.exe service install` and `service start`, run from the
+     installed copy so the service points at Program Files;
+  7. Start menu shortcut for all users
+     (`%ProgramData%\Microsoft\Windows\Start Menu\Programs\Arcadia Nexus.lnk`,
+     made by a hidden `powershell.exe` with `WScript.Shell`; a failure
+     here does not fail the install).
+  The window shows each stage, then starts the installed copy as the
+  user (not elevated) and closes. Failures, in en/es: prompt refused,
+  invite used/expired/revoked/unknown (no "Try again": a new code is
+  needed), coordinator unreachable (with the detail), other certificate,
+  name refused, no `wintun.dll`, anything else with its detail.
+- **Uninstall** (Settings, only in the installed copy; elsewhere it says
+  where the installed copy would be): a confirmation with "Also delete
+  this computer's network identity" (off by default: kept, a reinstall
+  reconnects without a new code), then one prompt for
+  `ArcadiaNexus.exe uninstall-elevated [--delete-data] --result <file>`:
+  stop and delete the service (the wintun adapter goes away with the
+  service's process; nexus-net has no separate "remove adapter"), delete
+  the shortcut, `wintun.dll` and a leftover `.old`, the data folder when
+  asked (and `%ProgramData%\Arcadia Nexus` when empty), then the exe and
+  its folder. **The running exe cannot delete itself**: it is marked for
+  deletion at the next restart (`MoveFileExW` with
+  `MOVEFILE_DELAY_UNTIL_REBOOT`, file first, then the folder), and a
+  short-lived hidden `powershell.exe` retries deleting it every 0.5 s for
+  up to 60 s and then removes the folder; the window closes 4 s after
+  success so that can happen. Window settings in `%APPDATA%\Arcadia Nexus`
+  stay. The device stays on the coordinator's list until the owner
+  removes it (`devices remove`).
+- **Embedded `wintun.dll`** (CLAUDE.md exception, Greg 2026-12-07): see
+  section 6, "Embedding wintun.dll". `install::WINTUN` holds the bytes
+  and their SHA-256; Settings → About shows the hash or "No wintun.dll
+  built into this copy".
+
+Modules: `install` (pure: paths, first-run decision, version
+comparison, code-field state, handover/result names and format, internal
+command lines and Windows quoting, install and uninstall plans,
+PowerShell helpers, progress format, failure kinds), `install::exec`
+(I/O), `install::elevate` (Win32: `ShellExecuteExW`, `MoveFileExW`),
+`gui::join` (the window), `gui::uninstall` (the Settings section). Texts:
+`join.*`, `uninstall.*`, `settings.about.wintun*`. Tests: every pure part
+above, plus the handover file being created, limited, read back and
+removed. Not covered by tests: elevation, the copy, the service, the
+shortcut and the uninstall on a real PC (section 6.7).
+
 ### `nexus-ports` Minecraft server status (P2-03)
 
 Library, no I/O except `client`. Asks a Minecraft Java Edition server
@@ -772,6 +874,32 @@ rustfmt and clippy, Visual Studio 2022 Build Tools (C++ workload + Windows
 SDK), about 15 GB free. `Check-Setup.ps1 -Install` installs them.
 Running the network (not building) needs admin once, to install the
 service and the virtual adapter.
+
+**Embedding wintun.dll** (friend installer, P2-05). The official amd64
+`wintun.dll` may be built into `ArcadiaNexus.exe` (CLAUDE.md exception).
+It is never committed and nothing downloads it: get the zip yourself
+from <https://www.wintun.net/> (for example `wintun-0.14.1.zip`), take
+`wintun\bin\amd64\wintun.dll`, keep it outside the repo and point the
+variable at it before building:
+
+```
+setx NEXUS_WINTUN_DLL "D:\Development\Arcadia Nexus\wintun\bin\amd64\wintun.dll"
+# new terminal, then as usual:
+scripts\build-windows.ps1 -Root . -NoDeploy      # or Build-Nexus.cmd -Ref <branch>
+```
+
+`build-windows.ps1` checks the file first (Authenticode status `Valid`,
+signer subject containing "WireGuard LLC", an amd64 PE file) and stops
+with a clear message otherwise; its SHA-256 is printed and written to
+`BUILD-INFO.txt` (`Wintun:` line). `crates/nexus-app/build.rs` embeds it
+with `include_bytes!` behind `cfg(nexus_wintun)`, set only when the
+variable is set (it rebuilds when the variable changes), refuses a
+non-amd64 file, and records the SHA-256 for the installer and Settings →
+About. Without the variable everything builds and tests as before; the
+exe has no embedded DLL, the installer says so (en/es), and `run` and
+the service keep using a `wintun.dll` next to the exe. `Build-Nexus.cmd`
+(outside the repo, unchanged) inherits the variable; it runs the copy of
+`build-windows.ps1` from the checkout it starts in.
 
 ### 6.1 `nexus-net`: try the tunnel (P1-03, no coordinator yet)
 
@@ -1177,6 +1305,92 @@ running as in 6.2 or 6.4, coordinator `serve` running):
    "Invite" button. With another Windows account the screen says it
    cannot read this device's identity.
 9. Switch themes and language in Settings: the screen follows.
+
+### 6.7 A friend installs with one exe (P2-05)
+
+Untested by Claude (needs a clean PC, the real administrator prompt,
+SmartScreen, the real `wintun.dll` and the service). The data folder is
+per machine, so the join window only appears on a PC that never joined:
+a friend's PC, a Hyper-V virtual machine, or Windows Sandbox (good for
+the window, the refused prompt and the error lines).
+
+1. **Build with the DLL**: get `wintun.dll` and set `NEXUS_WINTUN_DLL`
+   (section 6, "Embedding wintun.dll"); build. `BUILD-INFO.txt` has a
+   `Wintun:` line, and Settings → About in the new exe shows the same
+   SHA-256 as `Get-FileHash <the dll>`. Without the variable the About
+   line says no DLL is built in.
+2. **Regression on your own PC**: double click the deployed
+   `ArcadiaNexus.exe` in `D:\Development\Arcadia Nexus`: the normal
+   window opens as before (the PC is joined and has its service).
+3. On the PC with the coordinator:
+   `ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565`
+   and copy the `nexus1:` line.
+4. Put only `ArcadiaNexus.exe` on the clean PC the way a friend gets it
+   (a download from Drive or a chat, so Windows marks it as downloaded).
+   Double click it: SmartScreen says "Windows protected your PC"; "More
+   info" → "Run anyway" (the window's note names exactly these).
+5. "Join a network" / "Unirte a una red" opens (560 x 660, Oro arcano):
+   compare with the mockup. The name field holds the computer name and
+   "Join and install" is greyed out.
+6. Type `hello` → "This is not an invite code ..."; paste half the code
+   → "cut off"; paste the whole code (also with the chat's quotes or a
+   line break) → green border and "Valid code · network at <your DuckDNS
+   name>". Clear the name → the hint turns into "Use 1 to 64 characters".
+7. Click "Join and install", answer **No** at the administrator prompt:
+   "Windows did not get administrator permission, so nothing was
+   installed." Check that nothing exists: no
+   `C:\Program Files\Arcadia Nexus`, no `C:\ProgramData\Arcadia Nexus`,
+   and `dir $env:TEMP\ArcadiaNexus-*` finds nothing.
+8. "Try again", answer **Yes**: the card shows "Joining the network",
+   "Copying ...", "Installing the private connection", "Starting the
+   network service", then "Done"; the window closes and the normal
+   window opens. In Task Manager → Details (add the "Elevated" column)
+   it is **not** elevated. It lists your PC with `direct` or `relay`.
+9. Check the install: `C:\Program Files\Arcadia Nexus` has
+   `ArcadiaNexus.exe` and `wintun.dll` (same SHA-256 as in step 1);
+   `services.msc` shows "Arcadia Nexus" running, automatic;
+   the Start menu has "Arcadia Nexus";
+   `icacls "C:\ProgramData\Arcadia Nexus\Agent\device.toml"` lists only
+   the user, Administrators and SYSTEM; `dir $env:TEMP\ArcadiaNexus-*`
+   finds nothing. From the friend's PC,
+   `Test-NetConnection 100.64.0.1 -Port 25565` succeeds (with the server
+   running) and `-Port 3389` fails.
+10. Double click the downloaded exe again: the installed app's window
+    comes forward, no join window.
+11. Errors (each on a PC without a device): the code from step 3 again →
+    "This invite was already used" (and no "Try again"); a code revoked
+    with `ArcadiaNexusCoord.exe invites revoke <id>` → "cancelled";
+    with `serve` stopped on the PC → "Could not reach the network ...
+    Details: ..." and "Try again" works once `serve` runs again.
+12. **No DLL**: build without `NEXUS_WINTUN_DLL`, run that exe on a clean
+    PC, paste a code, click: the card says the copy was built without
+    `wintun.dll`, **without** an administrator prompt and without using
+    the code. Put the official `wintun.dll` next to that exe and try
+    again: it installs (the DLL is copied).
+13. **Uninstall, keep data**: in the installed app, Settings →
+    "Uninstall" → "Uninstall Arcadia Nexus…" → leave "Also delete ..."
+    unticked → "Uninstall" → Yes. The section says it was removed and
+    the window closes after about 4 s. Within a minute (else after a
+    restart) `C:\Program Files\Arcadia Nexus` is gone; the service, the
+    Start menu entry and the `ArcadiaNexus` adapter (`Get-NetAdapter`)
+    are gone; `C:\ProgramData\Arcadia Nexus\Agent` is still there. Double
+    click the downloaded exe: "Install Arcadia Nexus" → "Install" → Yes:
+    it is back without a new code.
+14. **Uninstall, delete data**: the same with "Also delete ..." ticked:
+    `C:\ProgramData\Arcadia Nexus` is gone too, and the downloaded exe
+    opens the join window again. On the PC:
+    `ArcadiaNexusCoord.exe devices remove <id>`.
+15. **Update**: in a scratch checkout (do not commit) set
+    `version = "0.1.1"` in the root `Cargo.toml`, build, and run that exe
+    on the installed PC with the app's window open: "Update Arcadia
+    Nexus ... Version 0.1.0 is installed ... This file is version 0.1.1"
+    → "Update" → Yes. The service restarts with the new exe; About shows
+    0.1.1; `ArcadiaNexus.exe.old` in Program Files disappears after a
+    restart. "Open the installed app" instead just opens it.
+16. Languages and themes: `setx ARCADIA_NEXUS_LANG en` (new session) for
+    English; the join window uses the theme saved for the Windows user,
+    so pick Grafito or Claro in Settings before step 14 and check the
+    join window afterwards in that theme.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 

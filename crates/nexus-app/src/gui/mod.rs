@@ -10,8 +10,10 @@
 //! for good (the service keeps the network running either way).
 
 mod invites;
+pub mod join;
 mod paint;
 mod screens;
+mod uninstall;
 
 use std::net::Ipv4Addr;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -129,6 +131,8 @@ pub struct App {
     #[cfg(windows)]
     tray: Option<crate::tray::Tray>,
     tray_line: String,
+    /// "Uninstall" in Settings (P2-05).
+    uninstall: uninstall::Uninstall,
     invites: invites::Invites,
 }
 
@@ -207,6 +211,7 @@ impl App {
             #[cfg(windows)]
             tray: None,
             tray_line: String::new(),
+            uninstall: uninstall::Uninstall::new(),
             invites,
         };
         app.apply_theme(ctx);
@@ -324,6 +329,10 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.hide(ctx);
+        }
+        if self.uninstall.poll(ctx, &self.texts) {
+            // Uninstalled: exit, so the exe can be deleted.
+            self.quit();
         }
         if self
             .status_read
