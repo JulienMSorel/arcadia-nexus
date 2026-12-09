@@ -215,6 +215,9 @@ pub mod size {
 pub mod layout {
     pub const WINDOW_W: f32 = 1200.0;
     pub const WINDOW_H: f32 = 780.0;
+    /// A guest's simple view (mockup `Invitado.dc.html`).
+    pub const GUEST_W: f32 = 900.0;
+    pub const GUEST_H: f32 = 620.0;
     pub const TITLE_BAR_H: f32 = 36.0;
     pub const NAV_W: f32 = 220.0;
     pub const LIST_W: f32 = 390.0;
@@ -335,6 +338,13 @@ impl Theme {
         self.accent.over(self.surface, self.tint_alpha)
     }
 
+    /// The background of the guest's "only this port" note: the guest
+    /// colour at 8 % over the window, as the mockup's
+    /// `rgba(196,155,240,.08)`.
+    pub fn note_bg(&self) -> Rgb {
+        self.guest.over(self.bg, 0.08)
+    }
+
     /// Every text colour on every background the window draws it on
     /// (`what`, text, background). The UI uses no other combination; the
     /// unit test checks each one reaches [`MIN_TEXT_CONTRAST`].
@@ -389,6 +399,17 @@ impl Theme {
             ("invite code", self.text, self.title_bar),
             ("port error", self.warn, self.surface),
             ("option card text", self.text_muted, self.selected),
+            // The Minecraft screens (P2-06).
+            ("server online line", self.ok, self.surface),
+            ("message of the day", self.text_muted, self.title_bar),
+            ("server address", self.text, self.title_bar),
+            ("player chip", self.text, self.raised),
+            ("leave the network link", self.danger, self.bg),
+            ("guest header", self.text_muted, self.bg),
+            ("guest header name", self.text, self.bg),
+            ("guest note", self.text_muted, self.note_bg()),
+            ("guest note highlight", self.text, self.note_bg()),
+            ("remove access button", self.danger, self.surface),
         ]
     }
 }
@@ -453,6 +474,8 @@ mod tests {
         );
         // rgba(226,179,60,.14) over #17131f.
         assert_eq!(ORO_ARCANO.tint(), Rgb(0x332923));
+        // The guest note: rgba(196,155,240,.08) over #17131f.
+        assert_eq!(ORO_ARCANO.note_bg(), Rgb(0x251e30));
     }
 
     #[test]

@@ -197,6 +197,95 @@ pub fn paint_button(
     }
 }
 
+/// Wrapped text made of runs: plain runs in `plain` with the body font,
+/// highlighted runs (`true`) in `strong_colour` and semibold.
+pub fn rich(
+    painter: &Painter,
+    runs: &[(String, bool)],
+    px: f32,
+    plain: Color32,
+    strong_colour: Color32,
+    max_width: f32,
+) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    for (text, highlighted) in runs {
+        let format = if *highlighted {
+            TextFormat::simple(strong(px), strong_colour)
+        } else {
+            TextFormat::simple(body(px), plain)
+        };
+        job.append(&view::keep_units(text), 0.0, format);
+    }
+    job.wrap.max_width = max_width.max(1.0);
+    painter.layout_job(job)
+}
+
+/// Width of a pill chip with this text (13 px, 12 px sides).
+pub fn chip_width(painter: &Painter, text: &str) -> f32 {
+    let g = painter.layout_no_wrap(text.to_string(), body(13.0), Color32::WHITE);
+    12.0 * 2.0 + g.size().x
+}
+
+/// A pill chip (a player's name): raised fill, border, 13 px text.
+pub fn chip(painter: &Painter, theme: &Theme, rect: Rect, text: &str) {
+    painter.rect(
+        rect,
+        CornerRadius::same((rect.height() / 2.0).min(127.0) as u8),
+        c(theme.raised),
+        Stroke::new(1.0, c(theme.border)),
+        StrokeKind::Inside,
+    );
+    let g = painter.layout_no_wrap(text.to_string(), body(13.0), c(theme.text));
+    galley_mid(
+        painter,
+        g,
+        rect.min.x + 12.0,
+        rect.center().y,
+        c(theme.text),
+    );
+}
+
+/// Lays out chips of `widths` in lines of `max_width`, `gap` apart;
+/// returns each chip's offset from the top left and the total height for
+/// chips `h` high.
+pub fn flow(widths: &[f32], max_width: f32, h: f32, gap: f32) -> (Vec<Vec2>, f32) {
+    let mut out = Vec::with_capacity(widths.len());
+    let (mut x, mut y) = (0.0, 0.0);
+    for w in widths {
+        if x > 0.0 && x + w > max_width {
+            x = 0.0;
+            y += h + gap;
+        }
+        out.push(Vec2::new(x, y));
+        x += w + gap;
+    }
+    let height = if widths.is_empty() { 0.0 } else { y + h };
+    (out, height)
+}
+
+/// An underlined text link at `pos` (left, vertical centre); true when
+/// clicked.
+pub fn link(ui: &Ui, pos: Pos2, text: &str, px: f32, colour: Color32, salt: &str) -> (Rect, bool) {
+    let painter = ui.painter();
+    let g = painter.layout_no_wrap(text.to_string(), body(px), colour);
+    let rect = Align2::LEFT_CENTER.anchor_size(pos, g.size());
+    let r = ui
+        .interact(rect.expand(3.0), ui.scope_id().with(salt), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let colour = if r.hovered() {
+        colour.gamma_multiply(1.15)
+    } else {
+        colour
+    };
+    painter.galley(rect.min, g, colour);
+    painter.hline(
+        rect.min.x..=rect.max.x,
+        rect.max.y + 1.5,
+        Stroke::new(1.0, colour),
+    );
+    (rect, r.clicked())
+}
+
 /// A 1 px horizontal line.
 pub fn hline(painter: &Painter, x0: f32, x1: f32, y: f32, colour: Color32) {
     painter.hline(x0..=x1, y + 0.5, Stroke::new(1.0, colour));
@@ -205,4 +294,28 @@ pub fn hline(painter: &Painter, x0: f32, x1: f32, y: f32, colour: Color32) {
 /// A 1 px vertical line.
 pub fn vline(painter: &Painter, x: f32, y0: f32, y1: f32, colour: Color32) {
     painter.vline(x - 0.5, y0..=y1, Stroke::new(1.0, colour));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chips_flow_onto_new_lines() {
+        let (pos, h) = flow(&[50.0, 50.0, 50.0], 120.0, 30.0, 8.0);
+        assert_eq!(
+            pos,
+            [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(58.0, 0.0),
+                Vec2::new(0.0, 38.0)
+            ]
+        );
+        assert_eq!(h, 68.0);
+        // A chip wider than the line still gets placed, alone.
+        let (pos, h) = flow(&[200.0, 20.0], 120.0, 30.0, 8.0);
+        assert_eq!(pos, [Vec2::new(0.0, 0.0), Vec2::new(0.0, 38.0)]);
+        assert_eq!(h, 68.0);
+        assert_eq!(flow(&[], 120.0, 30.0, 8.0), (Vec::new(), 0.0));
+    }
 }

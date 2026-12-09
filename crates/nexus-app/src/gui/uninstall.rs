@@ -82,6 +82,25 @@ impl Uninstall {
         false
     }
 
+    /// Is this the installed copy (the one that can uninstall itself)?
+    pub fn offered(&self) -> bool {
+        self.offered
+    }
+
+    /// The guest's "Salir de la red" (P2-06): the same uninstall, with the
+    /// device's network identity deleted too.
+    pub fn leave(
+        &mut self,
+        ctx: &egui::Context,
+        lang: crate::i18n::Lang,
+        texts: &crate::i18n::Texts,
+    ) {
+        if self.offered && matches!(self.phase, Phase::Idle | Phase::Failed(_)) {
+            self.delete_data = true;
+            self.start(ctx, lang, texts);
+        }
+    }
+
     fn start(&mut self, ctx: &egui::Context, lang: crate::i18n::Lang, texts: &crate::i18n::Texts) {
         match exec::prepare_uninstall(self.delete_data, lang) {
             Ok(internal) => {

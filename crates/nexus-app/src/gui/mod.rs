@@ -1,6 +1,8 @@
 //! The window (eframe/egui): title bar, navigation with the status band,
-//! the devices list with its detail panel, Invites (owner devices only,
-//! [`invites`]), Settings, and "coming in phase N" panels for the rest.
+//! the devices list with its detail panel, Minecraft and Invites (owner
+//! devices only, [`minecraft`], [`invites`]), Settings, and "coming in
+//! phase N" panels for the rest. A guest's device shows only the simple
+//! Minecraft view ([`guest`], P2-06).
 //! It reads `status.json` every two seconds and never writes the agent's
 //! files; theme and language go to the user's own settings file
 //! ([`crate::store::Prefs`]). The Invites screen talks to the coordinator
@@ -9,8 +11,10 @@
 //! Closing the window hides it; the tray icon brings it back or closes it
 //! for good (the service keeps the network running either way).
 
+mod guest;
 mod invites;
 pub mod join;
+mod minecraft;
 mod paint;
 mod screens;
 mod uninstall;
@@ -94,10 +98,9 @@ impl Screen {
     /// key of what it will do.
     pub fn coming(self) -> Option<(u8, &'static str)> {
         match self {
-            Screen::Minecraft => Some((2, "app.coming_soon.minecraft")),
             Screen::Files => Some((3, "app.coming_soon.files")),
             Screen::Remote => Some((4, "app.coming_soon.screen")),
-            Screen::Devices | Screen::Invites | Screen::Settings => None,
+            Screen::Devices | Screen::Minecraft | Screen::Invites | Screen::Settings => None,
         }
     }
 }
@@ -134,6 +137,12 @@ pub struct App {
     /// "Uninstall" in Settings (P2-05).
     uninstall: uninstall::Uninstall,
     invites: invites::Invites,
+    /// The Minecraft screens' server status (P2-06).
+    minecraft: minecraft::Minecraft,
+    /// The guest's simple view: Settings open, the leave confirmation.
+    guest: guest::Guest,
+    /// False while the window is hidden in the tray.
+    shown: bool,
 }
 
 pub fn app_icon(theme: &Theme) -> IconData {
@@ -149,11 +158,24 @@ pub fn app_icon(theme: &Theme) -> IconData {
 /// Opens the window; returns when it is closed for good.
 pub fn run(mut options: Options) -> Result<(), String> {
     let theme = ThemeId::from_config(&options.config.theme).theme();
+    // A guest's device opens at the size of its simple view (P2-06).
+    let guest = options
+        .data
+        .load_status()
+        .ok()
+        .flatten()
+        .and_then(|s| s.this_device.and_then(|d| d.role))
+        .is_some_and(|role| crate::minecraft_view::guest_view_only(Some(&role), None));
+    let (size, min) = if guest {
+        ([layout::GUEST_W, layout::GUEST_H], [760.0, 520.0])
+    } else {
+        ([layout::WINDOW_W, layout::WINDOW_H], [940.0, 600.0])
+    };
     let viewport = ViewportBuilder::default()
         .with_title("Arcadia Nexus")
         .with_app_id("ArcadiaNexus")
-        .with_inner_size([layout::WINDOW_W, layout::WINDOW_H])
-        .with_min_inner_size([940.0, 600.0])
+        .with_inner_size(size)
+        .with_min_inner_size(min)
         .with_decorations(false)
         .with_icon(app_icon(&theme));
     let native = eframe::NativeOptions {
@@ -192,6 +214,7 @@ impl App {
         );
         let theme = ThemeId::from_config(&options.config.theme).theme();
         let invites = invites::Invites::new(options.data.clone(), ctx.clone());
+        let minecraft = minecraft::Minecraft::new(ctx.clone());
         let mut app = App {
             data: options.data,
             prefs: options.prefs,
@@ -213,6 +236,9 @@ impl App {
             tray_line: String::new(),
             uninstall: uninstall::Uninstall::new(),
             invites,
+            minecraft,
+            guest: guest::Guest::default(),
+            shown: true,
         };
         app.apply_theme(ctx);
         app.read_status();
@@ -300,11 +326,13 @@ impl App {
         });
     }
 
-    fn hide(&self, ctx: &egui::Context) {
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.shown = false;
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     }
 
-    fn show(&self, ctx: &egui::Context) {
+    fn show(&mut self, ctx: &egui::Context) {
+        self.shown = true;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -342,6 +370,8 @@ impl eframe::App for App {
             self.tray_line = view::tray_status(&self.texts, self.status.as_ref(), unix_now());
         }
         invites::tick(self);
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        minecraft::tick(self, self.shown && !minimized);
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
             tray.update(&self.texts, &self.tray_line);
@@ -364,6 +394,16 @@ impl eframe::App for App {
 impl App {
     fn now(&self) -> u64 {
         unix_now()
+    }
+
+    /// The language in use (for the elevated steps' texts).
+    fn lang(&self) -> Lang {
+        i18n::pick_with_config(
+            self.lang_flag,
+            self.lang_var.as_deref(),
+            &self.config.language,
+            self.locale.as_deref(),
+        )
     }
 
     fn t(&self, key: &str) -> String {

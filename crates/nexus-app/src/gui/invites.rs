@@ -181,6 +181,53 @@ pub fn visible(app: &App) -> bool {
     model::nav_visible(status_role(app), app.invites.live_role())
 }
 
+// ------------------------------------------- for the Minecraft screens
+
+/// This device's role in `status.json`.
+pub(super) fn file_role(app: &App) -> Option<&Role> {
+    status_role(app)
+}
+
+/// This device's role as the coordinator last said it.
+pub(super) fn live_role(app: &App) -> Option<&Role> {
+    app.invites.live_role()
+}
+
+/// The coordinator's last answer (peers with their roles).
+pub(super) fn snapshot(app: &App) -> Option<&Snapshot> {
+    app.invites.snapshot.as_ref()
+}
+
+/// Is guest `id` being removed right now?
+pub(super) fn removing(app: &App, id: DeviceId) -> bool {
+    app.invites.busy(&Job::Remove(id))
+}
+
+/// Removes guest `id` from the network (`DELETE /v1/devices/{id}`), as
+/// "Quitar" in the Invites screen does.
+pub(super) fn remove(app: &mut App, id: DeviceId) {
+    app.invites.action_error = None;
+    app.invites.send(Job::Remove(id));
+}
+
+/// Why the last revoke or remove failed, as a notice.
+pub(super) fn action_failure(app: &App, ui: &mut Ui) {
+    if let Some(failure) = app.invites.action_error.clone() {
+        failure_notice(app, ui, &failure);
+    }
+}
+
+/// "Invitar a jugar": the Invites screen with a fresh form for a friend
+/// with Minecraft on `device` (the one hosting the server).
+pub(super) fn minecraft_preset(app: &mut App, device: Option<DeviceId>) {
+    let inv = &mut app.invites;
+    inv.created = None;
+    inv.create_error = None;
+    let me = inv.me();
+    inv.form.reset(device.or(me));
+    app.screen = Screen::Invites;
+}
+
 /// Every frame: takes the worker's answers and asks for fresh lists when
 /// the screen opens and every 30 s while it is open. When `status.json`
 /// does not say this device's role, asks the coordinator once, so an
@@ -191,19 +238,22 @@ pub fn tick(app: &mut App) {
         app.invites.apply(outcome, now);
     }
     let open = app.screen == Screen::Invites;
+    // The owner's Minecraft screen lists who has access from the same
+    // answers (P2-06).
+    let lists_shown = open || app.screen == Screen::Minecraft;
     let role_unknown = status_role(app).is_none();
     let inv = &mut app.invites;
     let due = inv
         .last_refresh
         .map_or(true, |t| t.elapsed() >= REFRESH_EVERY);
-    let wanted = (open && (!inv.was_open || due)) || (!inv.probed && role_unknown);
+    let wanted = (lists_shown && (!inv.was_open || due)) || (!inv.probed && role_unknown);
     // Every job ends with fresh lists, so never stack refreshes.
     if wanted && inv.in_flight.is_empty() {
         inv.probed = true;
         inv.last_refresh = Some(Instant::now());
         inv.send(Job::Refresh);
     }
-    inv.was_open = open;
+    inv.was_open = lists_shown;
     if open && !visible(app) {
         app.screen = Screen::Devices;
     }
@@ -352,7 +402,7 @@ fn lists_column(app: &mut App, ui: &mut Ui, list: Rect) {
 
 /// What a small button looks like.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Small {
+pub(super) enum Small {
     /// "Revocar", "Quitar": danger text and border.
     Danger,
     /// "Cancelar": text colour and border.
@@ -368,7 +418,7 @@ fn small_font(kind: Small) -> FontId {
     }
 }
 
-fn small_width(ui: &Ui, text: &str, kind: Small) -> f32 {
+pub(super) fn small_width(ui: &Ui, text: &str, kind: Small) -> f32 {
     let g = ui
         .painter()
         .layout_no_wrap(text.to_string(), small_font(kind), Color32::WHITE);
@@ -420,7 +470,7 @@ fn paint_small(
 }
 
 /// A small button at `rect`; true when clicked (and enabled).
-fn small_button(
+pub(super) fn small_button(
     ui: &Ui,
     theme: &Theme,
     rect: Rect,

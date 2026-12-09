@@ -142,6 +142,8 @@ pub(crate) mod tests {
             include_str!("install/exec.rs"),
             include_str!("gui/join.rs"),
             include_str!("gui/uninstall.rs"),
+            include_str!("gui/minecraft.rs"),
+            include_str!("gui/guest.rs"),
             include_str!("minecraft_view.rs"),
         ];
         let mut keys = Vec::new();
