@@ -52,6 +52,7 @@ Arcadia Nexus joins your devices in one private network from any network
 |------|----------|------|
 | 41641 | UDP | WireGuard on every device (direct paths only; never the relay) |
 | 8443 | TCP | Coordinator API and relay (TLS, `/v1/relay`) on the PC |
+| 41642 | TCP | File service (shared folders, P3-01) on every owner device, bound to its virtual IP only, inside the tunnel; never forwarded |
 
 Only the PC forwards these two ports on the router. The coordinator keeps
 a DuckDNS name pointed at the PC's public IP, checks TCP 8443 from
@@ -106,10 +107,10 @@ the pinned fingerprint and the one-time token are the security.
 
 | Crate | Kind | Holds |
 |-------|------|-------|
-| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`); no I/O |
+| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`), `files` (the file protocol's wire types and frames, `shares.toml` with `defaults_version`, `RelPath` path checks, `allowed_callers`; P3-01, section on `nexus-files`); no I/O |
 | `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, guest port filter on every device (P2-01), static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
-| `nexus-files` | lib | shared folder list, browse/download/upload with resume |
+| `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below). Later: client and transfer manager (P3-02) |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
 | `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7) |
@@ -849,6 +850,171 @@ PowerShell helpers, progress format, failure kinds), `install::exec`
 above, plus the handover file being created, limited, read back and
 removed. Not covered by tests: elevation, the copy, the service, the
 shortcut and the uninstall on a real PC (section 6.7).
+
+### `nexus-files` file service (P3-01)
+
+Shared folders live on the device that shares them. Only Greg's own
+(owner) devices may use them; guests cannot even connect. Library only:
+P3-03 runs the server inside the agent service and edits the share list,
+P3-02 adds the client.
+
+**Who may connect.** The server listens on TCP **41642** bound to the
+device's **virtual IP** (`start` refuses `0.0.0.0`), so it is reachable
+only inside the WireGuard tunnel, which binds each source virtual IP to a
+peer's key. A connection is accepted only if its source IP is in the
+`AllowedCallers` handle; the agent fills it at every sync with
+`nexus_core::files::allowed_callers(me, peers)`: every **owner** peer,
+never this device's own IP, nothing at all when this device is a guest.
+Everyone else (guests, unknown addresses, this device itself, IPv6) is
+disconnected before any byte is read. Every request checks the set again,
+so a device removed from the peers list stops at its next request. (The
+guest port filter, P2-01, also drops 41642 from guests.)
+
+**Shares** (`shares.toml` in the agent data folder; ACL and the
+"Carpetas" screen are P3-03's):
+
+```toml
+defaults_version = 1
+
+[[shares]]
+id = "fotos"            # 1..=32 of a-z 0-9 - _ ; used on the wire
+name = "Fotos"          # shown to other devices
+path = 'D:\Fotos'       # never leaves this device
+read_only = true        # default (CLAUDE.md rule 3)
+```
+
+`nexus_core::files::parse_shares` upgrades any version (unknown keys
+kept, missing `read_only` = read-only, wrong types reset, entries without
+a valid id or path or with a repeated id left out and listed in
+`dropped`); `nexus_files::shares_file::{load, save}` read it (rewriting it
+when upgraded) and write it atomically. The running server takes the list
+through a `SharedShares` handle; a share removed there is refused at the
+next request.
+
+**Protocol** (version 1, `nexus_core::files`; no HTTP: a blocking server
+with a thread per connection, like the agent, and nothing to parse but
+small JSON frames):
+
+1. Client sends the 4 bytes `NXF1`; server answers `NXF1`.
+2. Then requests one at a time. Every message is a frame: 4-byte
+   big-endian length + JSON. Requests at most 16 KiB, answers at most
+   4 MiB.
+3. Request: `{"op": "<op>", "share": "<id>", ...}`. Answer:
+   `{"ok": {"kind": "<kind>", ...}}` or
+   `{"error": {"code": "<code>", "message": "<for developers>"}}`.
+
+| `op` | Fields | Answer `kind` | Write? |
+|------|--------|---------------|--------|
+| `shares` | - | `shares` {`protocol`, `shares`: [{`id`, `name`, `read_only`}]} | |
+| `list` | `path`, `start` (0), `limit` (≤ 1000) | `entries` {`path`, `total`, `start`, `entries`: [{`name`, `kind` file/dir, `size`, `modified`, `hidden`}]} sorted by name ignoring case | |
+| `stat` | `path` | `entry` {`entry`} | |
+| `hash` | `path` | `hash` {`size`, `sha256`} | |
+| `read` | `path`, `offset` (0), `length` (to the end) | `data` {`offset`, `length`, `size`, `modified`} **then `length` raw bytes** | |
+| `upload_status` | `path` | `upload_status` {`partial`} bytes already held | yes |
+| `write` | `path`, `offset`, `length`, `finish`, `overwrite`, `sha256` | `ready` {`offset`}; **client sends `length` raw bytes**; then `written` {`size`, `finished`, `sha256`} | yes |
+| `upload_cancel` | `path` | `done` | yes |
+| `mkdir` | `path` (parent must exist) | `done` | yes |
+| `rename` | `path`, `name` (same folder) | `done` | yes |
+| `move` | `from`, `to` (same share, target must not exist) | `done` | yes |
+| `delete` | `path` | `deleted` {`trash_id`} | yes |
+| `trash_list` | - | `trash` {`items`: [{`id`, `path`, `kind`, `size`, `deleted_at`, `expires_at`, `deleted_by`: {`device_id`, `name`}}]} newest first | |
+| `trash_restore` | `id`, `to` (optional other path) | `restored` {`path`} | yes |
+| `trash_purge` | `id` (none: empty the trash) | `purged` {`count`} | yes |
+
+Error codes: `bad_request`, `invalid_path`, `unknown_share`,
+`share_missing`, `not_found`, `already_exists`, `not_a_directory`,
+`is_a_directory`, `read_only`, `link_refused`, `offset_mismatch`,
+`hash_mismatch`, `busy`, `rate_limited`, `too_large`, `protected`, `io`.
+After an error the connection stays usable, except when the stream can
+no longer be kept in step (a bad frame length, a failure in the middle of
+raw bytes): then the server closes it. A read-only share answers
+`read_only` to every request marked "Write?" above.
+
+**Uploads and resume.** Bytes go to a hidden partial file
+`.<name>.nexus-part` in the target folder (same volume, so the final
+rename is atomic), appended as they arrive: a cut connection keeps what
+arrived. The client asks `upload_status` and sends a `write` at that
+`offset` (`offset` 0 starts again; any other offset must equal the
+partial size, else `offset_mismatch`). With `finish` the server hashes
+the whole partial file, compares it with `sha256` if given (a mismatch
+drops the partial file: `hash_mismatch`), and renames it over the target
+(only with `overwrite` if the target exists). One upload per path at a
+time (`busy`). Names ending in `.nexus-part` are never listed nor
+accepted. An abandoned partial file stays until the same upload restarts
+or is cancelled.
+
+**Paths** (`RelPath::parse`): relative to the share, `/` or `\`, `""`
+for the share's folder. Refused: a leading separator (absolute, UNC,
+`\\?\`, `\\.\`), `..` and `.`, any `:` (drive letters, alternate data
+streams), `<>"|?*`, control characters, reserved device names (CON, PRN,
+AUX, NUL, CONIN$, CONOUT$, COM0-9, LPT0-9, COM¹²³/LPT¹²³, with any
+extension or trailing spaces before it), names ending in `.` or space,
+names over 255 UTF-16 units, paths over 1024 units or 64 levels.
+Then, on disk, every component is checked: a symbolic link, junction or
+mount point anywhere refuses the request (`link_refused`; `std` reports
+these name-surrogate reparse points as links on Windows), and the path
+as resolved by the OS must still be inside the share's (resolved)
+folder. Other reparse points (OneDrive placeholders, deduplicated files)
+do not redirect names and are served. Links are not listed. A share's
+own folder may itself be a junction. Files are only reached through
+these checks; a local user who swaps a folder for a junction between the
+check and the open is out of scope (that needs local write access).
+
+**Protected folders.** `ServerOptions::protected` (always the agent data
+folder, which holds `device.toml`) and the trash are never listed or
+served, and a folder containing them cannot be deleted, moved or
+renamed (`protected`), even if Greg shares `C:\`.
+
+**Trash (decision P3-01).** Deleted items go to an app trash per share,
+`<agent data>\trash\<share id>\<id>` plus `<id>.json` (original path,
+kind, size, when, the deleting device's id and name), outside the shared
+folder, so it never shows in listings. Not the Windows Recycle Bin: the
+service runs as SYSTEM, whose recycle bin (`$Recycle.Bin\S-1-5-18`) Greg
+never sees in Explorer, and putting items into Greg's own bin would mean
+impersonating his logon session, which does not exist when he is logged
+off. Items are restored to their path (missing parent folders are made
+again) or to `to`; an existing entry there gives `already_exists` (the
+app then offers "<name> (restored)" with its own localised text). A
+restore never goes outside the share (`to` is a checked `RelPath`). Items
+older than 30 days are purged when the server starts, every hour, and on
+`trash_list`. Moving into the trash is a rename on the same volume; when
+the share is on another drive than the agent data folder it is a copy and
+then a delete (links inside a copied folder are left out, never
+followed), so deleting a big folder on another drive takes time and
+space on the system drive.
+
+**Limits** (`Limits::default()`): 32 connections in all, 8 per caller,
+4 transfers (`read`, `write`, `hash`) per caller at once (`busy`), 50
+requests per second per caller with bursts of 200 (`rate_limited`; the
+budget survives reconnecting), 10 s to send the greeting, 120 s idle
+between requests, 30 s without progress inside a transfer. Over the
+connection limit the server greets, answers the first request `busy` and
+closes.
+
+**Logs.** `ServerEvent`s go to a `Notify` callback: listening, refused
+callers (IP and reason), connection errors, failed requests (op and error
+code), purges; `Request` events (caller, op, share id, relative path) are
+debug level (`is_debug()`). No file contents or local paths, ever.
+
+Modules: `server` (accept loop, handles, limits, events), `fsops`
+(share-confined operations, trash), `wire` (frames on a stream),
+`limits` (counters, token bucket), `shares_file`. Tests: path rules
+(traversal, ADS, drive letters, UNC and `\\?\`, device names, trailing
+dot/space, lengths), frames and JSON shapes, `shares.toml` upgrade from
+version 0, limits; on a temp folder: list/stat/read ranges/hash, upload
+with resume and SHA-256 check, mkdir/rename/move, delete/restore/purge
+and 30-day expiry, a junction (`mklink /J`) out of the share refused for
+every operation, protected folders. `tests/server.rs` runs the server
+on 127.0.0.1 with test clients bound to 127.0.0.2 (owner laptop),
+127.0.0.3 (guest) and 127.0.0.4 (unknown): owner served, guest, unknown
+and own address refused, a caller removed while connected cut off,
+read-only refuses every write, a 1.5 MB download in three ranges and an
+upload cut after 400 KB then resumed both match the SHA-256, concurrent
+upload `busy`, rename/move/mkdir, delete, restore and purge with the
+deleting device recorded, bad paths and frames, connection, rate and idle
+limits. Not covered: the real virtual IP and tunnel, very large files,
+the cross-volume trash move, file symlinks when Windows refuses to create
+them (needs Developer Mode; the test says SKIPPED), OneDrive folders.
 
 ### `nexus-ports` Minecraft server status (P2-03)
 
