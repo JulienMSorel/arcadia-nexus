@@ -605,7 +605,8 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   "Shared with you" on a guest's device) with virtual IP, path and
   latency or last seen; the detail panel shows connection (path,
   latency, transferred, encryption) and device cards and "Copy IP".
-  Minecraft, Files and Remote screen show "Coming in phase N".
+  Files and Remote screen show "Coming in phase N"; Minecraft is
+  below (P2-06).
   The window reads `status.json` every 2 s and never writes the agent's
   files. Starting the exe again brings the running window forward (one
   window per Windows session). Started by a double click, it closes its
@@ -642,6 +643,43 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   background thread (`invite_worker`) and is followed by a refresh; the
   lists also refresh when the screen opens and every 30 s while it is
   open.
+- **Minecraft** (P2-06, owner devices only, like Invites): finds the
+  server by pinging (`nexus_ports::ping`, 3 s timeouts) port 25565 on
+  `127.0.0.1` for this device, then on the virtual IP of every other
+  owner device (by name); the first that answers is the host. The
+  status card shows "Online on <device>", version (with the mod loader:
+  "1.21.1 NeoForge"; "(modded)" when unknown) · port · answer time, the
+  MOTD and "players online / max"; while no answer is in it says
+  "Looking for the server...", and with none "Server offline" with
+  a hint and one line per device with the reason (refused, timed out,
+  network, unresolved, not a Minecraft answer). Clicking the card asks
+  again at once. Side cards: "Playing now" (chips from the server's
+  player sample, "+N more", or why nobody is listed) and "Address for
+  your guests" (`<host VIP>:25565`, "Copy"). "Who has access" lists the
+  guest devices that may reach that port on the host (from the
+  Invites lists, else `status.json`), each with "Remove access" behind a
+  confirmation in the row, which removes the guest device as Invites'
+  "Remove" does; "Your devices: full access" closes the list. "Invite to
+  play" opens Invites with a friend invite for the host on 25565.
+- **Guest view** (P2-06): on a guest device (role guest in
+  `status.json`, or from the coordinator when the file has none) the
+  window is only this view, 900 x 620, no navigation, no maximize.
+  Header: "Connected to <owner device>'s network · guest access" (the
+  device name when only one owner device is reachable, else a neutral
+  line), "Settings" (the normal Settings with "Back") and "Leave the
+  network". One server card per port the guest may reach (25565 first,
+  any other reachable port is pinged too): online/offline, players,
+  MOTD, version ("use the same one in your Minecraft"), the address
+  `<owner VIP>:<port>` large with "Copy address", "Playing now", or the
+  offline reason and "Check now". Right column: "How to join"
+  (Multiplayer › Add server › paste) and a note that only that port of
+  that device is reachable. "Leave the network" asks first; on an
+  installed copy it runs the P2-05 uninstall with "Also delete" on (the
+  device's identity goes; it stays listed on the coordinator until the
+  owner removes it), else it explains how to leave. Pings run on a
+  background thread (`mc_worker`, one round at a time, all addresses in
+  parallel) every 10 s while a Minecraft view is visible and the window
+  is not hidden or minimized.
 - **Tray icon**: click opens the window; menu: Open, a status line,
   "Close the window" (the service keeps the network running). Closing
   the window (X) only hides it to the tray.
@@ -683,8 +721,13 @@ for the list, detail panel, status band and tray), `invites_view`
 (pure: time left, port chips and the new-invite form, the Pending and
 Invited people rows, error and notice texts), `invite_worker` (reads
 the device and coordinator settings, calls the coordinator on a
-background thread, answers over a channel), `gui` (`mod`: app state;
-`screens`; `invites`: the Invites screen; `paint`), `tray`, `service`,
+background thread, answers over a channel), `minecraft_view` (pure:
+guest targets from `status.json` or the peers list, owner host
+candidates and choice, guest-view decision, version/MOTD/players/offline
+texts, who-has-access rows), `mc_worker` (pings on a background
+thread), `gui` (`mod`: app state; `screens`; `invites`: the Invites
+screen; `minecraft`: the owner Minecraft screen; `guest`: the guest
+view; `paint`), `tray`, `service`,
 `platform` (single instance, console). Tests: theme contrast for every
 pair (including the Invites danger buttons, chips and code box), mockup
 colours, fonts on the `wght` axis, status file round trip and tracker
@@ -697,9 +740,14 @@ Invited people rows on the mockup network in en and es, expiry, nav
 visibility, every coordinator error and file problem to its en/es text
 (no raw codes), reading the settings without rewriting an old config,
 an unreachable coordinator giving a network message, and the code never
-showing in `Debug`. Not covered by tests: the window itself, the tray
-and the service under Windows (section 6.4), the Invites screen against
-a real network (section 6.6).
+showing in `Debug`; for Minecraft: guest cards from status and peers
+(sorting, 25565 first, full reach), the guest-view decision, host
+candidates and choice, version with mod loader, MOTD, players and
+"+N more", every offline reason in en and es, who-has-access rows, and
+the pinger against a fake server and a closed port. Not covered by
+tests: the window itself, the tray and the service under Windows
+(section 6.4), the Invites screen against a real network (section 6.6),
+the Minecraft screens against a real server and guest (section 6.8).
 
 ### `nexus-app` friend installer (P2-05)
 
@@ -1391,6 +1439,57 @@ the window, the refused prompt and the error lines).
     English; the join window uses the theme saved for the Windows user,
     so pick Grafito or Claro in Settings before step 14 and check the
     join window afterwards in that theme.
+
+### 6.8 Minecraft screens in the window (P2-06)
+
+Claude ran the unit tests (view logic and the pinger against a fake
+server) and the build; untested: the window against a real Minecraft
+server, a real guest device and the uninstall from the guest view. On
+the PC (joined, service running, coordinator `serve` running):
+
+1. With no Minecraft server running, open `ArcadiaNexus.exe` →
+   "Minecraft": "Looking for the server..." for up to a few seconds,
+   then "Server offline" with one line per owner device ("Nothing is
+   listening on that port ..." for this PC). "Address for your guests"
+   still shows `<PC virtual IP>:25565`.
+2. Start the server (vanilla or NeoForge). Within 10 s (or click the
+   card) it says "Online on <PC>", the version ("1.21.1 NeoForge" for a
+   NeoForge server) · port 25565 · answer time, the MOTD and
+   "0 / <max> players". Join with your own Minecraft: within 10 s your
+   name is a chip in "Playing now" and the count is 1.
+3. "Copy": paste into Notepad: `<PC virtual IP>:25565`.
+4. "Who has access" lists every guest with 25565 on the PC
+   ("port 25565 on <PC>"), then "Your devices: full access". "Remove
+   access" on a test guest asks in the row; "Cancel" keeps it, "Remove
+   access" again removes it (it leaves Invites → "Invited people" too).
+5. "Invite to play": Invites opens with "A friend", the PC's
+   Minecraft 25565 ticked.
+6. On the laptop (an owner device) with the server only on the PC: its
+   Minecraft screen shows "Online on <PC>" (asked over the tunnel).
+7. **Guest**: join a test guest PC (6.7) with a code for 25565 on the
+   PC. Its window is only the guest view (900 x 620, no navigation, no
+   maximize button): "Connected to <PC>'s network · guest access", the
+   server card as on the owner, the address large with "Copy address",
+   "How to join" and the note "From here you can only reach port 25565
+   on <PC>". In Minecraft (same version) "Multiplayer › Add Server",
+   paste: you get in, and your name appears under "Playing now" on both
+   screens.
+8. Stop the server: within 10 s the guest card says "Offline" with the
+   reason and "Check now"; start it again and click "Check now".
+9. A guest with two ports (e.g. 25565 and 25566 with a second server)
+   sees two cards, 25565 first.
+10. Guest "Settings": the normal Settings with "← Back"; switch theme
+    and language: the view follows (all three themes, en and es).
+11. Guest "Leave the network" → the dialog → "Cancel" changes nothing.
+    On the installed copy "Leave and uninstall" → Yes at the
+    administrator prompt: the app is removed with its identity (as in
+    6.7, step 14) and the window closes. On a copy that is not
+    installed (`ArcadiaNexus.exe window` from a build folder) the
+    dialog only explains how to leave.
+12. Stop the server, minimize the window for a minute, start the
+    server, restore the window: it shows "Looking for the server..." or
+    the old state for a moment and then "Online" (pings pause while the
+    window is hidden or minimized and resume at once).
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
