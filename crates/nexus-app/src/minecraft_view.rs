@@ -293,7 +293,7 @@ pub enum OwnerState {
 pub fn owner_state(probes: &[Probe]) -> OwnerState {
     if let Some(i) = probes.iter().position(|p| p.online().is_some()) {
         OwnerState::Online(i)
-    } else if probes.is_empty() || probes.iter().any(|p| *p == Probe::Checking) {
+    } else if probes.is_empty() || probes.contains(&Probe::Checking) {
         OwnerState::Searching
     } else {
         OwnerState::Offline

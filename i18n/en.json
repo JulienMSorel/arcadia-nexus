@@ -20,7 +20,6 @@
   "app.window.close": "Hide to the tray (the network keeps running)",
   "app.window.error": "Could not open the window: {detail}",
   "app.coming_soon": "Coming in phase {phase}.",
-  "app.coming_soon.minecraft": "Share your Minecraft server with the people you invite: they see only port 25565.",
   "app.coming_soon.files": "Browse, download and upload files in the folders your devices share, right inside the app.",
   "app.coming_soon.screen": "See and control another of your Windows devices with Arcadia Nexus's own remote screen.",
   "app.band.coordinator_ok": "Coordinator reachable",

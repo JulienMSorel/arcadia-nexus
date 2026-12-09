@@ -20,7 +20,6 @@
   "app.window.close": "Ocultar en la bandeja (la red sigue activa)",
   "app.window.error": "No se pudo abrir la ventana: {detail}",
   "app.coming_soon": "Llega en la fase {phase}.",
-  "app.coming_soon.minecraft": "Comparte tu servidor de Minecraft con quienes invites: solo ven el puerto 25565.",
   "app.coming_soon.files": "Explora, descarga y sube archivos de las carpetas que comparten tus equipos, dentro de la app.",
   "app.coming_soon.screen": "Mira y controla otro de tus equipos con Windows con la pantalla remota propia de Arcadia Nexus.",
   "app.band.coordinator_ok": "Coordinador conectado",
