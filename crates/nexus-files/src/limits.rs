@@ -124,12 +124,14 @@ impl Counters {
         true
     }
 
+    /// Ends a connection. The caller's request budget is kept (callers are
+    /// only the owner devices, a handful), so reconnecting does not refill
+    /// it.
     pub fn close(&mut self, caller: Ipv4Addr) {
         if let Some(state) = self.callers.get_mut(&caller) {
-            state.connections = state.connections.saturating_sub(1);
-            self.total = self.total.saturating_sub(1);
-            if state.connections == 0 && state.transfers == 0 {
-                self.callers.remove(&caller);
+            if state.connections > 0 {
+                state.connections -= 1;
+                self.total = self.total.saturating_sub(1);
             }
         }
     }
