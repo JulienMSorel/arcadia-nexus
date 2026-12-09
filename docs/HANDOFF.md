@@ -142,6 +142,33 @@ Read this before starting any work, and update it when you finish one.
     Arcadia Nexus" when the exe starts without arguments.
   - **Untested:** ONBOARDING 6.7 (UAC, SmartScreen, real wintun, service,
     shortcut, uninstall, visuals).
+- **P2-06 merged** (PR #24, 2026-12-09): the Minecraft screens.
+  - Owner screen (owner devices only): status of the server found on
+    127.0.0.1:25565 or another owner device, players, the address for
+    guests with Copy, who has access with "Remove access" (removes the whole
+    guest device), "Invite to play" (opens Invites with 25565 ticked).
+  - Guest view: a guest device sees only this view: one card per reachable
+    port, "Copy address", how to join, the reach note, Settings, and "Leave
+    the network" (installed copy: uninstall with the identity deleted; the
+    device stays on the coordinator until the owner removes it).
+  - Pings every 10 s only while a Minecraft view is visible.
+  - **Untested:** ONBOARDING 6.8: nobody has looked at the window yet
+    (three themes, two languages), a real server, a real guest over the
+    tunnel.
+- **All phase 2 code is merged.** Phase 2 closes when Greg's manual tests
+  pass (ONBOARDING 6.6, 6.7, 6.8, plus the guest filter check) and a friend
+  on another network plays on `100.64.0.1:25565` while
+  `Test-NetConnection 100.64.0.1 -Port 3389` fails from the friend's PC.
+  Phase 1's manual tests 6.1–6.5 are still open too.
+- Follow-ups found in phase 2 (not started):
+  - store role/reach in `peers.json`, so cached peers get filter rules
+    before the first sync (P2-01);
+  - per-peer `reach` in `status.json` and a per-port access removal in the
+    API, so "Remove access" can take one port instead of the device
+    (P2-06);
+  - an owner person name for the guest header (P2-06);
+  - bump the app version per release (P2-05 update offer);
+  - raise `rust-version` to 1.89 (open since phase 1).
 
 ## 2. Decisions (grill, 2026-12-04)
 
