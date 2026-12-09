@@ -4,7 +4,9 @@
 //! device joins with nothing but the decoded code; expired, revoked and
 //! reused invites are refused with their own codes; guests get 403 on
 //! every management call; a removed guest leaves every peers list, its
-//! secret stops working and its relay connection is closed.
+//! secret stops working and its relay connection is closed. An owner
+//! device changes a guest's ports per device (P3-05) and the guest's next
+//! peers answer follows; bad changes are refused and change nothing.
 
 use std::net::SocketAddr;
 use std::path::Path;
