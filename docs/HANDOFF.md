@@ -160,15 +160,18 @@ Read this before starting any work, and update it when you finish one.
   on another network plays on `100.64.0.1:25565` while
   `Test-NetConnection 100.64.0.1 -Port 3389` fails from the friend's PC.
   Phase 1's manual tests 6.1–6.5 are still open too.
-- Follow-ups found in phase 2 (not started):
+- Follow-ups found in phase 2, planned in phase 3 as P3-05 and P3-06:
   - store role/reach in `peers.json`, so cached peers get filter rules
     before the first sync (P2-01);
   - per-peer `reach` in `status.json` and a per-port access removal in the
     API, so "Remove access" can take one port instead of the device
     (P2-06);
-  - an owner person name for the guest header (P2-06);
   - bump the app version per release (P2-05 update offer);
   - raise `rust-version` to 1.89 (open since phase 1).
+  Not planned yet: an owner person name for the guest header (P2-06).
+- **Phase 3 is planned** (TASKS.md, 2026-12-09): shared folders and the
+  explorer, file service on TCP 41642 on the virtual IP, owner devices
+  only. Mockups (P3-00) come first.
 
 ## 2. Decisions (grill, 2026-12-04)
 
@@ -190,6 +193,10 @@ Read this before starting any work, and update it when you finish one.
 | Phase 2 mockups | Invites, Minecraft (owner), Unirme, guest view: approved as published (Greg, 2026-12-07) |
 | Platforms | Windows first; Android in phase 5 |
 | Files | Explorer inside the app |
+| Who sees shared folders | Only Greg's own (owner) devices; guests see none and cannot reach the file service (Greg, 2026-12-09) |
+| Explorer actions | Full file manager: browse, download and upload with resume, new folder; in read-write shares also rename, move and delete (deleted items recoverable on the sharing device). Shares are read-only by default (Greg, 2026-12-09) |
+| Phase 2 follow-ups | Done in phase 3, in parallel (P3-05, P3-06) (Greg, 2026-12-09) |
+| File service | TCP 41642 on the virtual IP only, inside the tunnel; caller identified by source virtual IP, owners only; shares stored on the sharing device, never on the coordinator (coordinator, 2026-12-09) |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
 | App look | Three themes the user picks in Settings: **Oro arcano** (default; dark violet `#17131f`, gold `#e2b33c`, Cinzel titles, Inter text), **Grafito** (graphite `#121518`, steel blue `#5aa9e6`, Space Grotesk), **Claro** (white, vermilion `#e23d12`, Sofia Sans Condensed, Instrument Sans). Mockups: https://claude.ai/artifact/FPZ5ubjUyBPgnwHU8yr4Fv |
 

@@ -50,3 +50,46 @@ modules and the coordinator merges them one after the other.
 Phase 2 is done when a friend on another network joins with a code and
 plays on Greg's server, and `Test-NetConnection 100.64.0.1 -Port 3389`
 from the friend's PC fails.
+
+## Phase 3: shared folders and the explorer
+
+Goal: from any of Greg's own devices, open a folder another of his devices
+shares, in the app's own explorer: browse, download and upload with
+resume, create folders, and in read-write shares rename, move and delete
+(deleted items stay recoverable on the sharing device). Shares are
+read-only unless Greg marks them read-write (CLAUDE.md rule 3). Guests see
+no shares and cannot reach the file service. Decisions: HANDOFF section 2
+(2026-12-09).
+
+Design (coordinator): the file service listens on **TCP 41642 on the
+virtual IP only**, inside the WireGuard tunnel, and serves only callers
+whose source virtual IP belongs to an **owner** device in the current
+peers list (the tunnel binds source IP to the peer's key). Shares and
+their settings live on the sharing device (`shares.toml` in the agent data
+folder, `defaults_version`, ACL like `device.toml`); the coordinator
+never sees folder names or files (rule 2). The guest port filter already
+drops 41642 from guests.
+
+Wave 1 can run in parallel: P3-01 adds `nexus_core::files` (its own file)
+and fills `nexus-files`; P3-05 changes `nexus_core::proto`, `nexus-coord`,
+`nexus-net` and the root `Cargo.toml` (the only task of the wave that may
+touch it). Wave 2 tasks P3-03 and P3-06 both change `nexus-app` in
+separate modules and are merged one after the other, as is P3-04 in
+wave 3.
+
+| Id | Wave | Goal | May change | Done when | Depends | Status |
+|----|------|------|------------|-----------|---------|--------|
+| P3-00 | 1 | Mockups (coordinator, Oro arcano): "Carpetas" screen (folders this device shares: add, read-only / read-write, remove) and the explorer (device → share → path, list, transfers with progress and resume, new folder, rename, move, delete with confirmation, restore deleted) | artifact only | Greg picks them | - | todo |
+| P3-01 | 1 | File protocol and server: `nexus_core::files` (wire types, share config with `defaults_version`, path validation: no `..`, no absolute paths, no drive or UNC, no alternate data streams, no reserved device names, no escape through links or junctions) and the `nexus-files` server on TCP 41642 bound to the virtual IP: owner callers only (source virtual IP checked against the peers list), list, stat, download with ranges, upload with resume offset, new folder, rename, move, delete to a recoverable place on the sharing device (Windows Recycle Bin if reachable from the service, else an app trash with restore), read-only enforced on every write; size and rate limits | `nexus-core` (`files.rs`, one line in `lib.rs`), `nexus-files` | path-validation unit tests (traversal, links, ADS, reserved names); integration tests on localhost: owner allowed, guest and unknown refused, read-only refuses every write, ranged download and resumed upload give identical SHA-256, delete then restore | - | todo |
+| P3-05 | 1 | Phase 2 follow-ups: owner API and CLI to change a guest's ports per device (`PUT /v1/devices/{id}/access`, takes effect on the next sync); `peers.json` keeps role and reach so cached peers get filter rules before the first sync (old files upgrade); `rust-version = 1.89`; workspace version 0.2.0 and a "bump the version per release" note in ONBOARDING | `nexus-core` (`proto.rs`), `nexus-coord`, `nexus-net`, root `Cargo.toml`, `Cargo.lock`, docs | API tests: owner changes ports, guest gets 403, empty access refused; agent test: restart with cached peers applies the guest rules before any sync; build green on 1.89 | - | todo |
+| P3-02 | 2 | File client and transfer manager in `nexus-files`: browse, download and upload queue with resume after a dropped tunnel, SHA-256 check at the end, cancel, progress events; transfer state machine without I/O | `nexus-files` | state-machine unit tests; integration test: a transfer cut halfway resumes and matches the source hash | P3-01 | todo |
+| P3-03 | 2 | Run the file server inside the agent service and the "Carpetas" screen: add a folder (Windows folder picker), read-only or read-write, remove; who can use it (all owner devices); status of the service | `nexus-app`, `i18n` | matches the picked mockup; en + es; shares survive a restart; the server stops serving a removed share at once | P3-00, P3-01 | todo |
+| P3-06 | 2 | Per-port guest access in the window: "Quitar acceso" in the Minecraft and Invites screens takes away one port (P3-05 API) instead of removing the device; `status.json` carries each peer's reach | `nexus-app`, `i18n` | en + es; view-model tests; removing the last port offers to remove the device | P3-05 | todo |
+| P3-04 | 3 | Explorer screen: owner devices and their shares, breadcrumbs, list with size and date, download and upload (drag and drop from Windows), new folder, rename, move, delete with confirmation and restore, transfer list with progress, pause, resume and cancel | `nexus-app`, `i18n` | matches the picked mockup; en + es; works over the relay as well as direct | P3-00, P3-02, P3-03 | todo |
+
+Phase 3 is done when, from the laptop on a phone hotspot, Greg opens a
+folder the PC shares, downloads a file of several GB that resumes after
+the network is cut, uploads, renames, moves and deletes in a read-write
+share and restores the deleted file; a read-only share refuses every
+write; and from a guest device `Test-NetConnection 100.64.0.1 -Port 41642`
+fails.
