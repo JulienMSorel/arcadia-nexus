@@ -83,6 +83,13 @@ pub fn window(app: &mut App, ui: &mut Ui) {
     title_bar(app, ui, bar);
 
     let body = Rect::from_min_max(Pos2::new(full.min.x, bar.max.y), full.max);
+    if super::guest::shown(app) {
+        // A guest's device: the simple Minecraft view only, no nav (P2-06).
+        super::guest::view(app, ui, body);
+        toast(app, ui, full);
+        border_and_edges(app, ui, full);
+        return;
+    }
     let nav_rect = Rect::from_min_size(body.min, Vec2::new(layout::NAV_W, body.height()));
     nav(app, ui, nav_rect);
 
@@ -91,16 +98,22 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         Screen::Devices => devices(app, ui, main),
         Screen::Settings => settings(app, ui, main),
         Screen::Invites => super::invites::screen(app, ui, main),
+        Screen::Minecraft => super::minecraft::screen(app, ui, main),
         other => coming_soon(app, ui, main, other),
     }
 
     toast(app, ui, full);
+    border_and_edges(app, ui, full);
+}
+
+/// The 1 px window border and the resize edges (not when maximized).
+fn border_and_edges(app: &App, ui: &mut Ui, full: Rect) {
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
     if !maximized {
-        painter.rect_stroke(
+        ui.painter().rect_stroke(
             full,
             CornerRadius::ZERO,
-            Stroke::new(1.0, c(theme.border)),
+            Stroke::new(1.0, c(app.theme.border)),
             StrokeKind::Inside,
         );
         resize_edges(ui, full);
@@ -157,9 +170,16 @@ fn title_bar(app: &mut App, ui: &mut Ui, bar: Rect) {
         c(theme.text),
     );
 
-    // Caption buttons, 46 px each, at the right.
-    let buttons = [Caption::Minimize, Caption::Maximize, Caption::Close];
-    let drag = Rect::from_min_max(bar.min, Pos2::new(bar.max.x - 46.0 * 3.0, bar.max.y));
+    // Caption buttons, 46 px each, at the right (the guest's simple view
+    // has no maximize, as in its mockup).
+    let guest = super::guest::shown(app);
+    let buttons: &[Caption] = if guest {
+        &[Caption::Minimize, Caption::Close]
+    } else {
+        &[Caption::Minimize, Caption::Maximize, Caption::Close]
+    };
+    let n = buttons.len();
+    let drag = Rect::from_min_max(bar.min, Pos2::new(bar.max.x - 46.0 * n as f32, bar.max.y));
     let response = ui.interact(
         drag,
         ui.scope_id().with("title-drag"),
@@ -167,14 +187,14 @@ fn title_bar(app: &mut App, ui: &mut Ui, bar: Rect) {
     );
     let ctx = ui.ctx().clone();
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if response.double_clicked() {
+    if response.double_clicked() && !guest {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     } else if response.drag_started() {
         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
     }
 
-    for (k, which) in buttons.into_iter().enumerate() {
-        let x = bar.max.x - 46.0 * (3 - k) as f32;
+    for (k, which) in buttons.iter().copied().enumerate() {
+        let x = bar.max.x - 46.0 * (n - k) as f32;
         let rect = Rect::from_min_max(
             Pos2::new(x, bar.min.y),
             Pos2::new(x + 46.0, bar.max.y - 1.0),
@@ -337,7 +357,8 @@ fn nav(app: &mut App, ui: &mut Ui, rect: Rect) {
     // Items: 9 px padding around a 14 px line (about 18 px), 2 px apart.
     let item_h = 36.0;
     for screen in Screen::ALL {
-        if screen == Screen::Invites && !super::invites::visible(app) {
+        // Invites and Minecraft: owner devices only.
+        if matches!(screen, Screen::Invites | Screen::Minecraft) && !super::invites::visible(app) {
             continue;
         }
         let r = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), item_h));
@@ -933,7 +954,7 @@ fn card(
 
 // --- Settings ----------------------------------------------------------------
 
-fn settings(app: &mut App, ui: &mut Ui, main: Rect) {
+pub(super) fn settings(app: &mut App, ui: &mut Ui, main: Rect) {
     let inner = Rect::from_min_max(
         main.min + Vec2::new(22.0, 20.0),
         main.max - Vec2::new(22.0, 0.0),
@@ -1273,7 +1294,7 @@ fn coming_soon(app: &mut App, ui: &mut Ui, main: Rect, screen: Screen) {
 
 // --- Toast -------------------------------------------------------------------
 
-fn toast(app: &mut App, ui: &mut Ui, full: Rect) {
+pub(super) fn toast(app: &mut App, ui: &mut Ui, full: Rect) {
     let Some((text, at)) = app.toast.clone() else {
         return;
     };

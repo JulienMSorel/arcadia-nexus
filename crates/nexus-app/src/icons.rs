@@ -35,6 +35,10 @@ pub enum Icon {
     Plus,
     /// Two sheets: "Copy code".
     Copy,
+    /// An isometric block: the guest's "Servidor de Minecraft" card.
+    Cube,
+    /// A padlock: the guest's "only this port" note.
+    Lock,
 }
 
 impl Icon {
@@ -163,8 +167,40 @@ impl Icon {
                 },
                 line(&[(5.0, 15.0), (5.0, 5.0), (5.6, 3.6), (7.0, 3.0), (17.0, 3.0)]),
             ],
+            Icon::Cube => vec![
+                Closed(vec![
+                    (12.0, 2.0),
+                    (21.0, 7.0),
+                    (21.0, 17.0),
+                    (12.0, 22.0),
+                    (3.0, 17.0),
+                    (3.0, 7.0),
+                ]),
+                line(&[(3.0, 7.0), (12.0, 12.0), (21.0, 7.0)]),
+                line(&[(12.0, 12.0), (12.0, 22.0)]),
+            ],
+            Icon::Lock => vec![
+                RoundRect {
+                    min: (5.0, 11.0),
+                    size: (14.0, 10.0),
+                    r: 2.0,
+                },
+                Line(lock_shackle()),
+            ],
         }
     }
+}
+
+/// The padlock's shackle: up from (8, 11), a half circle of radius 4
+/// around (12, 7), down to (16, 11).
+fn lock_shackle() -> Vec<(f32, f32)> {
+    let mut pts = vec![(8.0, 11.0)];
+    for k in 0..=12 {
+        let a = std::f32::consts::PI * (1.0 + k as f32 / 12.0);
+        pts.push((12.0 + 4.0 * a.cos(), 7.0 + 4.0 * a.sin()));
+    }
+    pts.push((16.0, 11.0));
+    pts
 }
 
 /// An eight-tooth gear around (12, 12).
@@ -277,6 +313,8 @@ mod tests {
             Icon::Gear,
             Icon::Plus,
             Icon::Copy,
+            Icon::Cube,
+            Icon::Lock,
         ] {
             let shapes = icon.shapes();
             assert!(!shapes.is_empty());

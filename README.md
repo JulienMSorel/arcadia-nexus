@@ -100,7 +100,14 @@ Windows user. On your own devices, Invites lists pending invites (with
 the time left and "Revoke") and invited people ("Remove"), and makes a
 new code for a friend (only the ports you tick, Minecraft 25565 ready)
 or for another device of yours, with "Copy code"; the code is shown
-only there, once. Closing the window hides it to the tray icon. The network
+only there, once. Minecraft (own devices) finds your server on 25565
+on this PC or another of your devices and shows whether it is online,
+the version (with NeoForge/Forge), MOTD, who is playing, the address
+for your guests with "Copy", who has access ("Remove access") and
+"Invite to play". A friend's device shows only a simple view: one card
+per server they may reach with its status and address, how to join
+from Minecraft, Settings and "Leave the network". Closing the window
+hides it to the tray icon. The network
 itself runs as a Windows service:
 
 ```
@@ -112,7 +119,9 @@ The service runs the same agent as `run` and writes `status.json`
 (public data only) for the window. Details:
 [docs/ONBOARDING.md, section 6.4](docs/ONBOARDING.md#64-window-tray-icon-and-service-p1-07);
 trying the Invites screen:
-[section 6.6](docs/ONBOARDING.md#66-invites-screen-in-the-window-p2-04).
+[section 6.6](docs/ONBOARDING.md#66-invites-screen-in-the-window-p2-04);
+the Minecraft screens:
+[section 6.8](docs/ONBOARDING.md#68-minecraft-screens-in-the-window-p2-06).
 
 ## DuckDNS name and outside port check
 

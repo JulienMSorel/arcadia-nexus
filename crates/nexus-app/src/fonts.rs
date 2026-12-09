@@ -206,6 +206,7 @@ mod tests {
                     "service.",
                     "join.",
                     "uninstall.",
+                    "minecraft.",
                 ];
                 if window.iter().any(|p| key.starts_with(p)) {
                     text.push_str(&value);
@@ -215,7 +216,7 @@ mod tests {
         // Drawn by the code: line ends, separators, no-break space, and
         // what device names and paths commonly hold.
         text.push_str(
-            "…·—–≈→←↑↓\u{a0}ñÑáéíóúüÁÉÍÓÚ¿¡°±×%#@&_\\/:;|<>[]{}()'\"`~^*+=!?$€0123456789",
+            "…·—–≈→←↑↓“”›\u{a0}ñÑáéíóúüÁÉÍÓÚ¿¡°±×%#@&_\\/:;|<>[]{}()'\"`~^*+=!?$€0123456789",
         );
         text.push_str("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
         let chars: String = {
