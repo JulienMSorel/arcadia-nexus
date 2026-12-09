@@ -197,6 +197,7 @@ Read this before starting any work, and update it when you finish one.
 | Explorer actions | Full file manager: browse, download and upload with resume, new folder; in read-write shares also rename, move and delete (deleted items recoverable on the sharing device). Shares are read-only by default (Greg, 2026-12-09) |
 | Phase 2 follow-ups | Done in phase 3, in parallel (P3-05, P3-06) (Greg, 2026-12-09) |
 | File service | TCP 41642 on the virtual IP only, inside the tunnel; caller identified by source virtual IP, owners only; shares stored on the sharing device, never on the coordinator (coordinator, 2026-12-09) |
+| Phase 3 mockups | Archivos (Explorar; Este equipo comparte) and Borrar y papelera: approved as published; deleted items go to a per-share trash on the sharing device, restorable for 30 days (Greg, 2026-12-09) |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
 | App look | Three themes the user picks in Settings: **Oro arcano** (default; dark violet `#17131f`, gold `#e2b33c`, Cinzel titles, Inter text), **Grafito** (graphite `#121518`, steel blue `#5aa9e6`, Space Grotesk), **Claro** (white, vermilion `#e23d12`, Sofia Sans Condensed, Instrument Sans). Mockups: https://claude.ai/artifact/FPZ5ubjUyBPgnwHU8yr4Fv |
 
