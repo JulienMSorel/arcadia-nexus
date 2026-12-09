@@ -15,7 +15,7 @@ use nexus_coord::settings::{self, AddressError, AddressSource, DuckDns};
 use nexus_coord::store::{Store, StoreError};
 use nexus_coord::updater::{self, Updater};
 use nexus_coord::{console, duckdns, server, tls};
-use nexus_core::device::{DeviceId, Role};
+use nexus_core::device::{DeviceId, GuestAccess, Role};
 use nexus_core::invite::InviteCode;
 
 fn main() -> ExitCode {
@@ -69,6 +69,10 @@ fn main() -> ExitCode {
         Command::DeviceRemove { common, id } => {
             let t = texts(common.lang);
             run_device_remove(&t, common, *id).map_err(|e| (t, e))
+        }
+        Command::DeviceAccess { common, id, access } => {
+            let t = texts(common.lang);
+            run_device_access(&t, common, *id, access).map_err(|e| (t, e))
         }
         Command::AddressShow { common } => {
             let t = texts(common.lang);
@@ -287,6 +291,50 @@ fn run_device_remove(t: &Texts, common: &Common, id: DeviceId) -> Result<(), Box
         Err(StoreError::LastOwner) => {
             Err(t.tf("coord.devices.last_owner", &[("id", &id_text)]).into())
         }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn run_device_access(
+    t: &Texts,
+    common: &Common,
+    id: DeviceId,
+    access: &GuestAccess,
+) -> Result<(), BoxError> {
+    let dir = data_dir(common);
+    let store = Store::open(&dir.join(cli::DB_FILE))?;
+    let devices = store.devices()?;
+    let name_of = |id: DeviceId| {
+        devices
+            .iter()
+            .find(|d| d.device_id == id)
+            .map_or_else(|| "?".to_string(), |d| d.name.clone())
+    };
+    match store.set_guest_access(id, access) {
+        Ok(guest) => {
+            for line in console::access_changed_lines(t, &guest, &devices) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Err(StoreError::DeviceNotFound(_)) => Err(t
+            .tf("coord.devices.not_found", &[("id", &id.to_string())])
+            .into()),
+        Err(StoreError::NotAGuest(_)) => Err(t
+            .tf(
+                "coord.devices.not_a_guest",
+                &[("id", &id.to_string()), ("name", &name_of(id))],
+            )
+            .into()),
+        Err(StoreError::UnknownDevice(other)) => Err(t
+            .tf("coord.invite.unknown_device", &[("id", &other.to_string())])
+            .into()),
+        Err(StoreError::NotAnOwner(other)) => Err(t
+            .tf(
+                "coord.invite.not_owner",
+                &[("id", &other.to_string()), ("name", &name_of(other))],
+            )
+            .into()),
         Err(e) => Err(e.into()),
     }
 }
