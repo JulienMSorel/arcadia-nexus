@@ -149,6 +149,7 @@ ArcadiaNexusCoord.exe invites [list]
 ArcadiaNexusCoord.exe invites revoke ID
 ArcadiaNexusCoord.exe devices [list]
 ArcadiaNexusCoord.exe devices remove ID
+ArcadiaNexusCoord.exe devices access ID --device 1 --ports 25565[,25575] [--device 3 --ports 8080]
 ArcadiaNexusCoord.exe address [show] | set HOST:PORT | clear
 ArcadiaNexusCoord.exe fingerprint
 ArcadiaNexusCoord.exe status [--check] [--port 8443]
@@ -187,6 +188,21 @@ ArcadiaNexusCoord.exe duckdns clear | status
   30 s from the CLI (the relay refreshes its device list on the next
   keepalive). The last owner device cannot be removed, nor (through the
   API) the calling device itself.
+- **Changing a guest's ports** (P3-05; `devices access ID` or
+  `PUT /v1/devices/{id}/access`): the `--device`/`--ports` pairs (or the
+  body's `access`) **replace** what guest `ID` had, in one transaction
+  (`Store::set_guest_access`: the guest's `guest_access` rows go and the
+  new ones are written, or nothing changes). Same rules as a guest
+  invite: at least one port overall, no port 0, at most 32 per device,
+  only existing owner devices (an entry with no ports is allowed next to
+  one with ports and simply not written). An owner device as `ID` is
+  refused (`not_a_guest`, 409; the CLI says it already reaches every
+  port); an unknown `ID` is `not_found`. To take every port away, remove
+  the device instead. Nothing is pushed: every device picks the change
+  up at its next sync (15 s): the guest's peers list and `reach`, and
+  the owners' guest port filter (P2-01), which applies a removed port to
+  the very next packet. The relay follows within its 30 s policy refresh.
+  `devices access` prints the guest's new access per owner device.
 - **`address`** shows where codes point and why (`public_address` or
   DuckDNS), `address set HOST:PORT` stores a normalised `public_address`
   (lowercase name, IPv6 in brackets, port required), `address clear`
@@ -237,6 +253,7 @@ ArcadiaNexusCoord.exe duckdns clear | status
 | GET | `/v1/invites` | bearer, owner | - | `{invites: [{id, role, state, created_at, expires_at, used_at?, used_by?, used_by_name?, revoked_at?}]}` |
 | DELETE | `/v1/invites/{id}` | bearer, owner | - | 204 |
 | DELETE | `/v1/devices/{id}` | bearer, owner | - | 204 (also closes its relay connection) |
+| PUT | `/v1/devices/{id}/access` | bearer, owner | `{access: [{device, ports}]}` (guest `id`'s new ports per owner device) | 204 |
 
   Bearer = `Authorization: Bearer <secret>` from register. `role` is
   `{"kind": "owner"}` or `{"kind": "guest", "access": [{"device": 1,
@@ -252,12 +269,14 @@ ArcadiaNexusCoord.exe duckdns clear | status
   section 4 and expires 24 h after the call; the list shows pending
   invites and those that ended in the last 7 days. Error codes:
   `bad_json`, `invalid_invite`, `invalid_public_key`, `invalid_name`,
-  `invalid_endpoint`, `invalid_access` (400, a guest invite with no
-  ports, port 0, an unknown or guest device), `unauthorized` (401),
+  `invalid_endpoint`, `invalid_access` (400, a guest invite or access
+  change with no ports, port 0, more than 32 ports on a device, an
+  unknown or guest device), `unauthorized` (401),
   `invite_unknown`, `invite_used`, `invite_expired`, `invite_revoked`,
   `forbidden` (403, a guest asking for `/v1/server` or any invite or
   device call), `not_found` (404, also an unknown invite or device id),
-  `public_key_taken`, `last_owner`, `remove_self` (409),
+  `public_key_taken`, `last_owner`, `remove_self`, `not_a_guest` (409,
+  an access change for an owner device),
   `upgrade_required` (426, `/v1/relay` without the upgrade headers),
   `address_space_full`, `no_public_address` (503, neither
   `public_address` nor DuckDNS is set), `internal` (500); clients read
@@ -370,11 +389,15 @@ ArcadiaNexusCoord.exe duckdns clear | status
   disappears from the peer lists, its secret gets 401 and its relay
   connection closes; nobody removes itself and the last owner stays;
   codes carry `public_address` or none is made; a version 3 database
-  gives its invites 24 h from when they were made. `tests/api.rs` also
-  runs `invite`, `invites`, `invites revoke`, `devices remove` and
-  `address set/clear` as the real binary. Unit tests cover the parsers,
-  the schedule and backoff, settings upgrade, the evidence rule, invite
-  expiry and revocation in the store, and the invites table.
+  gives its invites 24 h from when they were made; an owner device
+  changes a guest's ports and the guest's next peers answer shows them;
+  owner targets, unknown ids and bad access are refused and change
+  nothing. `tests/api.rs` also runs `invite`, `invites`, `invites
+  revoke`, `devices remove`, `devices access` (en and es, refusals
+  included) and `address set/clear` as the real binary. Unit tests cover
+  the parsers, the schedule and backoff, settings upgrade, the evidence
+  rule, invite expiry and revocation in the store, access changes in the
+  store (replaced in place, all or nothing), and the invites table.
 
 ### `nexus-net` agent and `nexus-app` (agent loop, P1-04)
 
@@ -402,8 +425,9 @@ ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
   computer name. `--advertise` sets `advertised_endpoint` (see below).
   Client calls for the owner-only invite API are in
   `nexus_net::coord_client` (`create_invite`, `invites`,
-  `revoke_invite`, `remove_device`, `CoordClient::for_code`); the
-  window's Invites screen uses them (P2-04, see the window section).
+  `revoke_invite`, `remove_device`, `set_guest_access` (P3-05),
+  `CoordClient::for_code`); the window's Invites screen uses them
+  (P2-04, see the window section).
 - **run** creates the `ArcadiaNexus` adapter with the device's virtual
   IP, opens UDP `wireguard_port`, starts with the peers of the last run
   (`peers.json`) and then, every `sync_interval_secs` (15 s): fetches
@@ -454,8 +478,11 @@ ArcadiaNexus.exe status [--data-dir DIR] [--lang en|es]
   `advertised_endpoint` and `sync_interval_secs`), `device.toml` (device
   id, virtual IP, **private key and device secret**; never printed or
   logged; on Windows `icacls` limits it to this user, Administrators and
-  SYSTEM), `peers.json` (last peers, last sync and handshake times; public
-  data only).
+  SYSTEM), `peers.json` (last peers with their `role` and `reach` as the
+  coordinator last said (P3-05), last sync and handshake times; public
+  data only). A `peers.json` written before P3-05 has no `role`/`reach`:
+  it loads as it is, those peers stay closed until the first sync (see
+  the filter below), and the next sync writes the new fields.
 - **Language**: `--lang`, else `ARCADIA_NEXUS_LANG`, else the system locale.
 
 `nexus-net` modules: `engine` (peers added, removed, endpoint changed at
@@ -522,11 +549,16 @@ a tunnel to the PC still reaches only its ports (CLAUDE.md rule 3).
   limited.
 - **Owner to owner** and static test-config peers (section 6.1): no
   filter.
-- **Before the first sync** (peers cached in `peers.json`, whose roles are
-  not stored), every coordinator peer may only answer flows this device
-  opened (fail closed). The PC that hosts the coordinator syncs at once;
-  a device that cannot reach the coordinator at start gets no inbound
-  connections from other devices until it can.
+- **Before the first sync** (P3-05) the cached peers of `peers.json` get
+  the rules of the last sync from their stored `role` and `reach`
+  (`agent::cached_policy`, the same `Policy::from_peers` a sync uses), so
+  after a restart without the coordinator a guest still reaches its
+  ports and nothing else, and owners reach each other. This device's own
+  role is not stored: a cached `all` counts as seen by an owner, any
+  `ports` as seen by a guest (a guest never gets `all`; if one did, it
+  would get nothing out). A peer cached without `role` or `reach` (a
+  file from before P3-05) and any device not in the cache may only
+  answer flows this device opened (fail closed) until the first sync.
 - **Live**: the agent hands the engine new rules (`Policy::from_peers`)
   at every sync, before applying peer changes, under the same lock. A
   removed port applies to the next packet; flows a guest opened are never
@@ -551,7 +583,12 @@ by the guest itself and, with the guest's filter off, by the PC; nothing
 reaches the laptop (no route, and a tunnel the guest builds itself is
 filtered by the laptop); the PC opens a TCP flow and pings the guest and
 gets the answers; after the PC's access for the guest is removed,
-25565 is dropped too; PC to laptop is untouched.
+25565 is dropped too; PC to laptop is untouched. A second test restarts
+the PC from its cached peers (through JSON, like `peers.json`) with a
+coordinator nobody answers: before any sync it delivers the guest's
+25565, drops 3389 and still reaches the guest. Unit tests in `agent`
+check the cached rules for an owner and a guest device and that a
+`peers.json` entry without `role`/`reach` loads and stays closed.
 
 ### `nexus-app` window, tray icon and service (P1-07)
 
@@ -922,6 +959,32 @@ rustfmt and clippy, Visual Studio 2022 Build Tools (C++ workload + Windows
 SDK), about 15 GB free. `Check-Setup.ps1 -Install` installs them.
 Running the network (not building) needs admin once, to install the
 service and the virtual adapter.
+
+**Toolchain, `rust-version` and `Cargo.lock`** (P3-05). The toolchain is
+`stable` (`rust-toolchain.toml`). The workspace declares
+`rust-version = "1.89"`: the coordinator's dependencies (rusqlite 0.43,
+rcgen 0.14, sha2 0.11, time) need it. The window's dependencies need a
+newer one still (egui/eframe 0.38: 1.95, tray-icon 0.28 and muda: 1.92),
+so build `nexus-app` with current stable. Since `rust-version` is 1.89,
+`Cargo.lock` is in format 4. Re-resolving the lockfile (for example
+after a merge conflict) is a plain `cargo update -w`:
+`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback` is **not needed**.
+Checked on 2026-12-09 with cargo 1.100: `cargo update -w` with and
+without it gives the same `Cargo.lock` (the workspace's `resolver = "2"`
+already allows dependencies newer than `rust-version`, and `-w` only
+touches the workspace crates). Leave it out: for a newly added
+dependency it would pick the newest version that still supports 1.89,
+not the newest.
+
+**Release versions.** Bump `version` in `[workspace.package]` of the
+root `Cargo.toml` (0.2.0 now) for **every build handed to friends**,
+and commit it with the release. The friend installer (P2-05) offers
+"Update Arcadia Nexus" only when the downloaded exe's version is newer
+than the installed copy's, compared part by part (`0.2.1` > `0.2.0`,
+`0.10.0` > `0.9.0`); two builds with the same version look identical
+to it, so a friend's PC would keep starting the old installed copy.
+Small fixes: last number (`0.2.1`); a phase or anything visible:
+middle number (`0.3.0`).
 
 **Embedding wintun.dll** (friend installer, P2-05). The official amd64
 `wintun.dll` may be built into `ArcadiaNexus.exe` (CLAUDE.md exception).
@@ -1429,11 +1492,11 @@ the window, the refused prompt and the error lines).
     opens the join window again. On the PC:
     `ArcadiaNexusCoord.exe devices remove <id>`.
 15. **Update**: in a scratch checkout (do not commit) set
-    `version = "0.1.1"` in the root `Cargo.toml`, build, and run that exe
+    `version = "0.2.1"` in the root `Cargo.toml`, build, and run that exe
     on the installed PC with the app's window open: "Update Arcadia
-    Nexus ... Version 0.1.0 is installed ... This file is version 0.1.1"
+    Nexus ... Version 0.2.0 is installed ... This file is version 0.2.1"
     → "Update" → Yes. The service restarts with the new exe; About shows
-    0.1.1; `ArcadiaNexus.exe.old` in Program Files disappears after a
+    0.2.1; `ArcadiaNexus.exe.old` in Program Files disappears after a
     restart. "Open the installed app" instead just opens it.
 16. Languages and themes: `setx ARCADIA_NEXUS_LANG en` (new session) for
     English; the join window uses the theme saved for the Windows user,
@@ -1490,6 +1553,35 @@ the PC (joined, service running, coordinator `serve` running):
     server, restore the window: it shows "Looking for the server..." or
     the old state for a moment and then "Online" (pings pause while the
     window is hidden or minimized and resume at once).
+
+### 6.9 A guest's ports, and a restart without the coordinator (P3-05)
+
+Needs the PC (coordinator + service) and a guest device (a friend's PC,
+or the laptop joined as a guest) with 25565 on the PC, as in 6.7.
+
+1. `ArcadiaNexusCoord.exe devices`: note the guest's id (say 4) and the
+   PC's (1).
+2. `ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565,3389`
+   prints "<name> (device #4) may now reach only:" with the PC and
+   `25565,3389`. Within about 15 s, from the guest:
+   `Test-NetConnection 100.64.0.1 -Port 3389` succeeds (if Remote
+   Desktop is on) and `ArcadiaNexus.exe status` on the guest still shows
+   only the PC.
+3. `ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565`:
+   within about 15 s 3389 fails again from the guest, 25565 still works.
+   `devices access 1 --device 1 --ports 80` is refused ("one of your own
+   devices"); `--lang es` gives the Spanish texts.
+4. **Restart without the coordinator**: stop the coordinator
+   (`serve`), then restart the guest's service (or reboot it). Before
+   the coordinator is back, from the guest: 25565 on the PC works,
+   3389 and 445 fail. Do the same with the PC's service restarted
+   while the coordinator is stopped (on a PC that hosts both, stop
+   `serve` first): the guest still reaches 25565 and nothing else.
+   Start `serve` again; nothing changes.
+5. The first restart after installing this version starts from a
+   `peers.json` without roles: until the first sync the peers only
+   answer (fail closed), as before; from the next restart on, step 4
+   holds.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
