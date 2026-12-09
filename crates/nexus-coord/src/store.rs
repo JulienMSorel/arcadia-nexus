@@ -1200,38 +1200,49 @@ mod tests {
         let before = access_rows_of(&store, friend.device_id);
         let ports = |p: &[u16]| p.iter().copied().collect::<BTreeSet<u16>>();
 
-        let cases: [(DeviceId, GuestAccess, fn(&StoreError) -> bool); 6] = [
-            (DeviceId(99), GuestAccess::from([(pc, ports(&[1]))]), |e| {
-                matches!(e, StoreError::DeviceNotFound(DeviceId(99)))
-            }),
-            (pc, GuestAccess::from([(pc, ports(&[1]))]), |e| {
-                matches!(e, StoreError::NotAGuest(DeviceId(1)))
-            }),
-            (friend.device_id, GuestAccess::new(), |e| {
-                matches!(e, StoreError::NoAccess)
-            }),
+        // Each refusal by its error text (`StoreError` has no `PartialEq`).
+        let cases = [
+            (
+                DeviceId(99),
+                GuestAccess::from([(pc, ports(&[1]))]),
+                "no device 99",
+            ),
+            (
+                pc,
+                GuestAccess::from([(pc, ports(&[1]))]),
+                "device 1 is not a guest",
+            ),
+            (
+                friend.device_id,
+                GuestAccess::new(),
+                "a guest needs ports on a device",
+            ),
             (
                 friend.device_id,
                 GuestAccess::from([(pc, ports(&[]))]),
-                |e| matches!(e, StoreError::NoAccess),
+                "a guest needs ports on a device",
             ),
             // A good entry next to an unknown device: nothing is written.
             (
                 friend.device_id,
                 GuestAccess::from([(pc, ports(&[25566])), (DeviceId(42), ports(&[1]))]),
-                |e| matches!(e, StoreError::UnknownDevice(DeviceId(42))),
+                "no device 42",
             ),
             (
                 friend.device_id,
                 GuestAccess::from([(pc, ports(&[25566])), (other.device_id, ports(&[1]))]),
-                |e| matches!(e, StoreError::NotAnOwner(_)),
+                "device 3 is not an owner device",
             ),
         ];
         for (target, access, expected) in cases {
             let e = store.set_guest_access(target, &access).unwrap_err();
-            assert!(expected(&e), "{target} {access:?}: {e}");
+            assert_eq!(e.to_string(), expected, "{target} {access:?}");
             assert_eq!(access_rows_of(&store, friend.device_id), before);
         }
+        assert!(matches!(
+            store.set_guest_access(pc, &GuestAccess::from([(pc, ports(&[1]))])),
+            Err(StoreError::NotAGuest(DeviceId(1)))
+        ));
         assert_eq!(
             ErrorCode::from(StoreError::NotAGuest(pc)),
             ErrorCode::NotAGuest
