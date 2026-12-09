@@ -569,7 +569,7 @@
   "minecraft.owner.offline": "Servidor sin conexión",
   "minecraft.owner.offline.body": "Nadie responde en el puerto {port} de tus equipos. Inicia el servidor de Minecraft y esta pantalla se actualiza sola.",
   "minecraft.owner.playing_note": "Nombres de Minecraft, tal como los informa el servidor.",
-  "minecraft.owner.address": "Dirección para tus invitados",
+  "minecraft.owner.address": "Dirección para quienes invites",
   "minecraft.owner.copy": "Copiar",
   "minecraft.owner.address_note": "Solo funciona dentro de Arcadia Nexus. Tu servidor no queda abierto a internet.",
   "minecraft.access.title": "Quién tiene acceso",
