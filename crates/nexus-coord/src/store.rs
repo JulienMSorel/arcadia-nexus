@@ -141,8 +141,10 @@ pub enum StoreError {
     /// A guest invite names a guest device: guests only get ports on
     /// owner devices.
     NotAnOwner(DeviceId),
-    /// A guest invite without any port on any device.
+    /// A guest invite (or access change) without any port on any device.
     NoAccess,
+    /// An access change for an owner device: only guests have ports.
+    NotAGuest(DeviceId),
 }
 
 impl std::fmt::Display for StoreError {
@@ -167,7 +169,8 @@ impl std::fmt::Display for StoreError {
             StoreError::AddressSpaceFull => f.write_str("no free virtual IP"),
             StoreError::UnknownDevice(id) => write!(f, "no device {id}"),
             StoreError::NotAnOwner(id) => write!(f, "device {id} is not an owner device"),
-            StoreError::NoAccess => f.write_str("a guest invite needs ports on a device"),
+            StoreError::NoAccess => f.write_str("a guest needs ports on a device"),
+            StoreError::NotAGuest(id) => write!(f, "device {id} is not a guest"),
         }
     }
 }
@@ -189,6 +192,7 @@ impl From<StoreError> for ErrorCode {
             StoreError::InviteRevoked => ErrorCode::InviteRevoked,
             StoreError::InviteNotFound(_) | StoreError::DeviceNotFound(_) => ErrorCode::NotFound,
             StoreError::LastOwner => ErrorCode::LastOwner,
+            StoreError::NotAGuest(_) => ErrorCode::NotAGuest,
             StoreError::RemoveSelf => ErrorCode::RemoveSelf,
             StoreError::PublicKeyTaken => ErrorCode::PublicKeyTaken,
             StoreError::AddressSpaceFull => ErrorCode::AddressSpaceFull,
@@ -677,6 +681,44 @@ impl Store {
         Ok(device)
     }
 
+    /// Replaces the ports guest device `id` may reach with `access` (per
+    /// owner device), in one transaction: either every old row of
+    /// `guest_access` goes and the new ones are in, or nothing changes.
+    /// The same rules as a guest invite: every device named must be an
+    /// existing owner device, with at least one port overall (port lists
+    /// are checked by the caller, [`api::check_guest_access`]). An owner
+    /// device as `id` is refused (`NotAGuest`). Returns the device as it
+    /// is now. Every device sees the change at its next sync.
+    pub fn set_guest_access(
+        &self,
+        id: DeviceId,
+        access: &GuestAccess,
+    ) -> Result<DeviceRecord, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let device = Self::devices_where(&tx, Some(sql_id(id)))?
+            .into_iter()
+            .next()
+            .ok_or(StoreError::DeviceNotFound(id))?;
+        if device.role.is_owner() {
+            return Err(StoreError::NotAGuest(id));
+        }
+        check_owner_devices(&tx, access)?;
+        tx.execute("DELETE FROM guest_access WHERE guest_id = ?1", [sql_id(id)])?;
+        for (owner, ports) in access.iter().filter(|(_, p)| !p.is_empty()) {
+            tx.execute(
+                "INSERT INTO guest_access (guest_id, owner_id, ports) VALUES (?1, ?2, ?3)",
+                params![sql_id(id), sql_id(*owner), api::ports_to_text(ports)],
+            )?;
+        }
+        let device = Self::devices_where(&tx, Some(sql_id(id)))?
+            .into_iter()
+            .next()
+            .ok_or(StoreError::DeviceNotFound(id))?;
+        tx.commit()?;
+        Ok(device)
+    }
+
     /// A `server_status` record (see [`crate::outside`]), `None` when
     /// missing or unreadable.
     pub fn server_record<T: serde::de::DeserializeOwned>(
@@ -1090,6 +1132,114 @@ mod tests {
             store.remove_device(pc, Some(other.device_id)),
             Err(StoreError::LastOwner)
         ));
+    }
+
+    fn access_rows_of(store: &Store, guest: DeviceId) -> Vec<(i64, String)> {
+        let conn = store.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT owner_id, ports FROM guest_access WHERE guest_id = ?1 ORDER BY owner_id",
+            )
+            .unwrap();
+        stmt.query_map([sql_id(guest)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn guest_access_is_replaced_in_place() {
+        let store = Store::open_in_memory().unwrap();
+        let pc = owner(&store, 1, "PC");
+        let laptop = owner(&store, 2, "Laptop");
+        let token = store.create_invite(&Role::guest([(pc, [25565])])).unwrap();
+        let friend = store.register(&token, &key(3), "Friend").unwrap();
+        let token = store.create_invite(&Role::guest([(pc, [8080])])).unwrap();
+        let other = store.register(&token, &key(4), "Other").unwrap();
+
+        // More ports on the PC and a port on the laptop.
+        let both = GuestAccess::from([(pc, [25565, 25575].into()), (laptop, [8080].into())]);
+        let now = store.set_guest_access(friend.device_id, &both).unwrap();
+        assert_eq!(now.name, "Friend");
+        assert_eq!(now.role, Role::Guest { access: both });
+        assert_eq!(
+            store.authenticate(&friend.secret).unwrap().unwrap().role,
+            now.role
+        );
+        assert_eq!(
+            access_rows_of(&store, friend.device_id),
+            [(1, "25565,25575".into()), (2, "8080".into())]
+        );
+
+        // Down to the laptop only: the PC row goes; an empty entry is not
+        // written.
+        let laptop_only = GuestAccess::from([(pc, BTreeSet::new()), (laptop, [8080].into())]);
+        let now = store
+            .set_guest_access(friend.device_id, &laptop_only)
+            .unwrap();
+        assert_eq!(now.role, Role::guest([(laptop, [8080])]));
+        assert_eq!(
+            access_rows_of(&store, friend.device_id),
+            [(2, "8080".into())]
+        );
+        // The other guest is untouched.
+        assert_eq!(
+            store.authenticate(&other.secret).unwrap().unwrap().role,
+            Role::guest([(pc, [8080])])
+        );
+    }
+
+    #[test]
+    fn guest_access_changes_are_checked_and_all_or_nothing() {
+        let store = Store::open_in_memory().unwrap();
+        let pc = owner(&store, 1, "PC");
+        let token = store.create_invite(&Role::guest([(pc, [25565])])).unwrap();
+        let friend = store.register(&token, &key(2), "Friend").unwrap();
+        let token = store.create_invite(&Role::guest([(pc, [80])])).unwrap();
+        let other = store.register(&token, &key(3), "Other").unwrap();
+        let before = access_rows_of(&store, friend.device_id);
+        let ports = |p: &[u16]| p.iter().copied().collect::<BTreeSet<u16>>();
+
+        let cases: [(DeviceId, GuestAccess, fn(&StoreError) -> bool); 6] = [
+            (DeviceId(99), GuestAccess::from([(pc, ports(&[1]))]), |e| {
+                matches!(e, StoreError::DeviceNotFound(DeviceId(99)))
+            }),
+            (pc, GuestAccess::from([(pc, ports(&[1]))]), |e| {
+                matches!(e, StoreError::NotAGuest(DeviceId(1)))
+            }),
+            (friend.device_id, GuestAccess::new(), |e| {
+                matches!(e, StoreError::NoAccess)
+            }),
+            (
+                friend.device_id,
+                GuestAccess::from([(pc, ports(&[]))]),
+                |e| matches!(e, StoreError::NoAccess),
+            ),
+            // A good entry next to an unknown device: nothing is written.
+            (
+                friend.device_id,
+                GuestAccess::from([(pc, ports(&[25566])), (DeviceId(42), ports(&[1]))]),
+                |e| matches!(e, StoreError::UnknownDevice(DeviceId(42))),
+            ),
+            (
+                friend.device_id,
+                GuestAccess::from([(pc, ports(&[25566])), (other.device_id, ports(&[1]))]),
+                |e| matches!(e, StoreError::NotAnOwner(_)),
+            ),
+        ];
+        for (target, access, expected) in cases {
+            let e = store.set_guest_access(target, &access).unwrap_err();
+            assert!(expected(&e), "{target} {access:?}: {e}");
+            assert_eq!(access_rows_of(&store, friend.device_id), before);
+        }
+        assert_eq!(
+            ErrorCode::from(StoreError::NotAGuest(pc)),
+            ErrorCode::NotAGuest
+        );
+        assert_eq!(
+            ErrorCode::from(StoreError::DeviceNotFound(pc)),
+            ErrorCode::NotFound
+        );
     }
 
     /// A version 3 file (P1-06): the PC, an invite made an hour ago, one
