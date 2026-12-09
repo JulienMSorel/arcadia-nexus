@@ -562,6 +562,8 @@ mod tests {
                 virtual_ip: Ipv4Addr::new(100, 64, 0, 1),
                 endpoint: Some("203.0.113.1:41641".parse().unwrap()),
                 path: Some(PathKind::Direct),
+                role: None,
+                reach: None,
             }],
             990,
         );
