@@ -430,6 +430,9 @@ pub enum ErrorCode {
     RateLimited,
     /// A range, length or listing beyond what is allowed.
     TooLarge,
+    /// The app's own folder (agent data, trash) inside a share: never
+    /// served, moved or deleted.
+    Protected,
     /// Another error on this device (disk full, access denied, ...).
     Io,
 }
@@ -437,13 +440,20 @@ pub enum ErrorCode {
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // The serde name, so logs and JSON agree.
-        let text = serde_json_name(self);
-        f.write_str(text)
+        f.write_str(self.as_str())
     }
 }
 
-fn serde_json_name(code: &ErrorCode) -> &'static str {
+impl ErrorCode {
+    /// The JSON name (`read_only`), for logs and i18n keys.
+    pub fn as_str(self) -> &'static str {
+        error_code_name(self)
+    }
+}
+
+fn error_code_name(code: ErrorCode) -> &'static str {
     match code {
+        ErrorCode::Protected => "protected",
         ErrorCode::BadRequest => "bad_request",
         ErrorCode::InvalidPath => "invalid_path",
         ErrorCode::UnknownShare => "unknown_share",
@@ -1353,6 +1363,7 @@ mod tests {
             ErrorCode::OffsetMismatch,
             ErrorCode::Io,
             ErrorCode::NotADirectory,
+            ErrorCode::Protected,
         ] {
             let json = serde_json::to_string(&code).unwrap();
             assert_eq!(json, format!("\"{code}\""));

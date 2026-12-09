@@ -115,6 +115,7 @@ fn setup_with(limits: Limits) -> Option<Setup> {
         ServerOptions {
             bind: SocketAddrV4::new(SERVER_IP, 0),
             trash_dir: dir.path().join("agent").join("trash"),
+            protected: vec![dir.path().join("agent")],
             limits,
         },
         callers.clone(),
@@ -681,6 +682,7 @@ fn never_binds_to_every_address() {
         ServerOptions {
             bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
             trash_dir: dir.path().join("trash"),
+            protected: vec![],
             limits: Limits::default(),
         },
         AllowedCallers::default(),

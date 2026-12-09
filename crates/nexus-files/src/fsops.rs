@@ -264,25 +264,56 @@ pub struct ShareFs {
     root: PathBuf,
     /// `<trash base>/<share id>`; outside the shared folder.
     trash: PathBuf,
+    /// Folders never served even when a share contains them (the agent
+    /// data folder with the device key, the trash), canonical.
+    protected: Vec<PathBuf>,
     pub read_only: bool,
 }
 
 static TRASH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn protected_error() -> OpError {
+    OpError::new(ErrorCode::Protected, "this folder belongs to the app")
+}
+
 impl ShareFs {
     /// Opens a share. `trash_base` is the agent's trash folder (one
-    /// subfolder per share id); it must not be inside the share.
-    pub fn open(share: &Share, trash_base: &Path) -> OpResult<Self> {
+    /// subfolder per share id). `protected` folders (the agent data folder,
+    /// which holds `device.toml`, and the trash) are never served, listed,
+    /// moved or deleted, even if Greg shares a folder above them (`C:\`).
+    pub fn open(share: &Share, trash_base: &Path, protected: &[PathBuf]) -> OpResult<Self> {
         let missing = || OpError::new(ErrorCode::ShareMissing, "the shared folder is missing");
         let root = fs::canonicalize(&share.path).map_err(|_| missing())?;
         if !fs::metadata(&root).map_err(|_| missing())?.is_dir() {
             return Err(missing());
         }
+        let mut guarded: Vec<PathBuf> = protected
+            .iter()
+            .chain([&trash_base.to_path_buf()])
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
+        guarded.dedup();
         Ok(Self {
             root,
             trash: trash_base.join(&share.id),
+            protected: guarded,
             read_only: share.read_only,
         })
+    }
+
+    /// Is this canonical path inside a protected folder?
+    fn is_protected(&self, canon: &Path) -> bool {
+        self.protected.iter().any(|p| canon.starts_with(p))
+    }
+
+    /// Refuses to delete, move or rename `path` when a protected folder is
+    /// inside it (or is it).
+    fn guard_contents(&self, path: &Path) -> OpResult<()> {
+        let canon = fs::canonicalize(path).map_err(io_error)?;
+        if self.protected.iter().any(|p| p.starts_with(&canon)) {
+            return Err(protected_error());
+        }
+        Ok(())
     }
 
     /// The canonical folder (for tests and the owner's own screens).
@@ -332,6 +363,9 @@ impl ShareFs {
                 ErrorCode::LinkRefused,
                 "the path leaves the shared folder",
             ));
+        }
+        if self.is_protected(&canon) {
+            return Err(protected_error());
         }
         Ok(cur)
     }
@@ -389,6 +423,9 @@ impl ShareFs {
         if !meta.is_dir() {
             return Err(OpError::new(ErrorCode::NotADirectory, "not a folder"));
         }
+        // Entry names come from the file system, so joined to the canonical
+        // folder they compare exactly with the protected folders.
+        let canon_dir = fs::canonicalize(&path).map_err(io_error)?;
         let mut entries = Vec::new();
         for item in fs::read_dir(&path).map_err(io_error)? {
             let Ok(item) = item else { continue };
@@ -401,7 +438,7 @@ impl ShareFs {
             let Ok(meta) = fs::symlink_metadata(item.path()) else {
                 continue;
             };
-            if is_link(&meta) {
+            if is_link(&meta) || self.is_protected(&canon_dir.join(&name)) {
                 continue;
             }
             entries.push(entry(&name, &meta));
@@ -573,6 +610,7 @@ impl ShareFs {
         Self::not_root(rel)?;
         validate_name(name).map_err(|e| OpError::new(ErrorCode::InvalidPath, e.to_string()))?;
         let (from, _) = self.existing(rel)?;
+        self.guard_contents(&from)?;
         let parent = rel.parent().unwrap_or_default();
         let to_rel = parent
             .join(name)
@@ -600,6 +638,7 @@ impl ShareFs {
             ));
         }
         let (src, _) = self.existing(from)?;
+        self.guard_contents(&src)?;
         let dst = self.free_target(to)?;
         fs::rename(src, dst).map_err(io_error)
     }
@@ -629,6 +668,7 @@ impl ShareFs {
     pub fn delete(&self, rel: &RelPath, by: Option<Caller>, now: i64) -> OpResult<String> {
         Self::not_root(rel)?;
         let (path, meta) = self.existing(rel)?;
+        self.guard_contents(&path)?;
         fs::create_dir_all(&self.trash).map_err(io_error)?;
         let id = self.new_trash_id(now);
         let (item, meta_path) = self.trash_item(&id)?;
@@ -814,7 +854,7 @@ mod tests {
         fs::write(outside.join("secret.txt"), b"secret").unwrap();
         let mut share = Share::new("s", "S", share_dir.to_string_lossy());
         share.read_only = read_only;
-        let fs = ShareFs::open(&share, &trash).unwrap();
+        let fs = ShareFs::open(&share, &trash, &[]).unwrap();
         Fixture {
             _dir: dir,
             share_dir,
@@ -881,7 +921,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let share = Share::new("s", "S", dir.path().join("gone").to_string_lossy());
         assert_eq!(
-            ShareFs::open(&share, dir.path()).unwrap_err().code,
+            ShareFs::open(&share, dir.path(), &[]).unwrap_err().code,
             ErrorCode::ShareMissing
         );
     }
@@ -1229,7 +1269,69 @@ mod tests {
             return;
         }
         let share = Share::new("s", "S", link.to_string_lossy());
-        let fs = ShareFs::open(&share, &dir.path().join("trash")).unwrap();
+        let fs = ShareFs::open(&share, &dir.path().join("trash"), &[]).unwrap();
         assert_eq!(fs.stat(&rel("x.txt")).unwrap().size, 1);
+    }
+
+    #[test]
+    fn app_folders_inside_a_share_are_protected() {
+        // Greg shares a folder above the agent data folder (like C:\).
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("ProgramData").join("Agent");
+        let trash = data.join("trash");
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(data.join("device.toml"), b"private key").unwrap();
+        fs::write(dir.path().join("ProgramData").join("other.txt"), b"ok").unwrap();
+        let mut share = Share::new("c", "C", dir.path().to_string_lossy());
+        share.read_only = false;
+        let fs = ShareFs::open(&share, &trash, std::slice::from_ref(&data)).unwrap();
+
+        let protected = ErrorCode::Protected;
+        let (_, entries) = fs.list(&rel("ProgramData"), 0, None).unwrap();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["other.txt"], "the data folder is not listed");
+        assert_eq!(
+            fs.stat(&rel("ProgramData/Agent")).unwrap_err().code,
+            protected
+        );
+        // Windows names are case-insensitive: other spellings are refused too.
+        let other_case = fs.read(&rel("programdata/agent/device.toml"), 0, None);
+        assert!(matches!(
+            other_case.unwrap_err().code,
+            ErrorCode::Protected | ErrorCode::NotFound
+        ));
+        assert_eq!(
+            fs.read(&rel("ProgramData/Agent/device.toml"), 0, None)
+                .unwrap_err()
+                .code,
+            protected
+        );
+        assert_eq!(
+            fs.upload_paths(&rel("ProgramData/Agent/x"))
+                .unwrap_err()
+                .code,
+            protected
+        );
+        // Folders that contain it cannot be deleted, moved or renamed.
+        assert_eq!(
+            fs.delete(&rel("ProgramData"), None, 0).unwrap_err().code,
+            protected
+        );
+        assert_eq!(
+            fs.move_to(&rel("ProgramData"), &rel("Moved"))
+                .unwrap_err()
+                .code,
+            protected
+        );
+        assert_eq!(
+            fs.rename(&rel("ProgramData"), "X").unwrap_err().code,
+            protected
+        );
+        assert!(data.join("device.toml").exists());
+        // Its neighbours still work, and deleted items stay unlisted.
+        fs.delete(&rel("ProgramData/other.txt"), None, 0).unwrap();
+        let (_, entries) = fs.list(&rel("ProgramData"), 0, None).unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(fs.trash_list(0).unwrap().len(), 1);
     }
 }

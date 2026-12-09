@@ -85,8 +85,12 @@ pub struct ServerOptions {
     /// An unspecified address (0.0.0.0) is refused.
     pub bind: SocketAddrV4,
     /// The agent's trash folder (`<data dir>/trash`), one subfolder per
-    /// share. Must be outside every shared folder.
+    /// share. Never served, even when a share contains it.
     pub trash_dir: PathBuf,
+    /// Folders never served, listed, moved or deleted even when a share
+    /// contains them: always the agent data folder (it holds the device's
+    /// private key).
+    pub protected: Vec<PathBuf>,
     pub limits: Limits,
 }
 
@@ -222,6 +226,7 @@ struct Shared {
     callers: AllowedCallers,
     shares: SharedShares,
     trash_dir: PathBuf,
+    protected: Vec<PathBuf>,
     limits: Limits,
     counters: Mutex<Counters>,
     /// Uploads running: (share id, lowercase path).
@@ -265,6 +270,7 @@ pub fn start(
         callers,
         shares,
         trash_dir: options.trash_dir,
+        protected: options.protected,
         counters: Mutex::new(Counters::new(options.limits.clone())),
         limits: options.limits,
         uploads: Mutex::new(HashSet::new()),
@@ -297,7 +303,7 @@ fn purge_all(shared: &Shared) {
     let now = now_secs();
     let mut count = 0;
     for share in shared.shares.all() {
-        if let Ok(fs) = ShareFs::open(&share, &shared.trash_dir) {
+        if let Ok(fs) = ShareFs::open(&share, &shared.trash_dir, &shared.protected) {
             count += fs.purge_expired(now);
         }
     }
@@ -561,7 +567,7 @@ fn handle(
     if request.is_write() && share.read_only {
         return Err(OpError::new(ErrorCode::ReadOnly, "the share is read-only").into());
     }
-    let fs = ShareFs::open(&share, &shared.trash_dir)?;
+    let fs = ShareFs::open(&share, &shared.trash_dir, &shared.protected)?;
     let _slot = if request.is_transfer() {
         if !shared.counters().start_transfer(ip, now) {
             return Err(OpError::new(ErrorCode::Busy, "too many transfers at once").into());
