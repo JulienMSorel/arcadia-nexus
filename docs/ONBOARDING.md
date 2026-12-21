@@ -859,15 +859,18 @@ P3-03 runs the server inside the agent service and edits the share list,
 P3-02 adds the client.
 
 **Who may connect.** The server listens on TCP **41642** bound to the
-device's **virtual IP** (`start` refuses `0.0.0.0`), so it is reachable
+device's **virtual IP** (`start` refuses any address outside
+100.64.0.0/16, except loopback for tests), so it is reachable
 only inside the WireGuard tunnel, which binds each source virtual IP to a
 peer's key. A connection is accepted only if its source IP is in the
 `AllowedCallers` handle; the agent fills it at every sync with
 `nexus_core::files::allowed_callers(me, peers)`: every **owner** peer,
 never this device's own IP, nothing at all when this device is a guest.
 Everyone else (guests, unknown addresses, this device itself, IPv6) is
-disconnected before any byte is read. Every request checks the set again,
-so a device removed from the peers list stops at its next request. (The
+disconnected before any byte is read. Every request, and every 64 KiB of
+a running transfer, checks the set, the share and the server again: a
+removed device, a removed or changed share, or a stopped server cuts
+even a long download at once. (The
 guest port filter, P2-01, also drops 41642 from guests.)
 
 **Shares** (`shares.toml` in the agent data folder; ACL and the
@@ -887,9 +890,10 @@ read_only = true        # default (CLAUDE.md rule 3)
 kept, missing `read_only` = read-only, wrong types reset, entries without
 a valid id or path or with a repeated id left out and listed in
 `dropped`); `nexus_files::shares_file::{load, save}` read it (rewriting it
-when upgraded) and write it atomically. The running server takes the list
-through a `SharedShares` handle; a share removed there is refused at the
-next request.
+when upgraded, unless entries were left out: then the file stays as it
+is, so P3-03 must show `dropped` before saving over it) and write it
+atomically. The running server takes the list
+through a `SharedShares` handle.
 
 **Protocol** (version 1, `nexus_core::files`; no HTTP: a blocking server
 with a thread per connection, like the agent, and nothing to parse but
@@ -917,7 +921,7 @@ small JSON frames):
 | `rename` | `path`, `name` (same folder) | `done` | yes |
 | `move` | `from`, `to` (same share, target must not exist) | `done` | yes |
 | `delete` | `path` | `deleted` {`trash_id`} | yes |
-| `trash_list` | - | `trash` {`items`: [{`id`, `path`, `kind`, `size`, `deleted_at`, `expires_at`, `deleted_by`: {`device_id`, `name`}}]} newest first | |
+| `trash_list` | `start` (0), `limit` (≤ 1000) | `trash` {`total`, `start`, `items`: [{`id`, `path`, `kind`, `size`, `deleted_at`, `expires_at`, `deleted_by`: {`device_id`, `name`}}]} newest first | |
 | `trash_restore` | `id`, `to` (optional other path) | `restored` {`path`} | yes |
 | `trash_purge` | `id` (none: empty the trash) | `purged` {`count`} | yes |
 
@@ -938,10 +942,14 @@ arrived. The client asks `upload_status` and sends a `write` at that
 partial size, else `offset_mismatch`). With `finish` the server hashes
 the whole partial file, compares it with `sha256` if given (a mismatch
 drops the partial file: `hash_mismatch`), and renames it over the target
-(only with `overwrite` if the target exists). One upload per path at a
+(only with `overwrite` if the target exists; without it a finishing
+`write` is refused before any byte is sent). `written` and `hash` answers
+come only after the whole file was read: clients need a long timeout
+there for big files. One upload per path at a
 time (`busy`). Names ending in `.nexus-part` are never listed nor
 accepted. An abandoned partial file stays until the same upload restarts
-or is cancelled.
+or is cancelled. A name over 243 UTF-16 units leaves no room for the
+suffix and cannot be uploaded directly (`io`).
 
 **Paths** (`RelPath::parse`): relative to the share, `/` or `\`, `""`
 for the share's folder. Refused: a leading separator (absolute, UNC,
@@ -976,11 +984,12 @@ off. Items are restored to their path (missing parent folders are made
 again) or to `to`; an existing entry there gives `already_exists` (the
 app then offers "<name> (restored)" with its own localised text). A
 restore never goes outside the share (`to` is a checked `RelPath`). Items
-older than 30 days are purged when the server starts, every hour, and on
-`trash_list`. Moving into the trash is a rename on the same volume; when
+older than 30 days are purged when the server starts and every hour (also
+those of removed shares), and on `trash_list`. The trash follows the share
+id: a new share that reuses an id sees the old share's trash. Moving into the trash is a rename on the same volume; when
 the share is on another drive than the agent data folder it is a copy and
-then a delete (links inside a copied folder are left out, never
-followed), so deleting a big folder on another drive takes time and
+then a delete (made under a partial name and renamed when complete; links
+inside a copied folder are left out, never followed), so deleting a big folder on another drive takes time and
 space on the system drive.
 
 **Limits** (`Limits::default()`): 32 connections in all, 8 per caller,
@@ -1003,7 +1012,8 @@ Modules: `server` (accept loop, handles, limits, events), `fsops`
 dot/space, lengths), frames and JSON shapes, `shares.toml` upgrade from
 version 0, limits; on a temp folder: list/stat/read ranges/hash, upload
 with resume and SHA-256 check, mkdir/rename/move, delete/restore/purge
-and 30-day expiry, a junction (`mklink /J`) out of the share refused for
+and 30-day expiry, a move between volumes (a real one when the temp
+folder and the repo are on different drives), a junction (`mklink /J`) out of the share refused for
 every operation, protected folders. `tests/server.rs` runs the server
 on 127.0.0.1 with test clients bound to 127.0.0.2 (owner laptop),
 127.0.0.3 (guest) and 127.0.0.4 (unknown): owner served, guest, unknown
@@ -1011,9 +1021,10 @@ and own address refused, a caller removed while connected cut off,
 read-only refuses every write, a 1.5 MB download in three ranges and an
 upload cut after 400 KB then resumed both match the SHA-256, concurrent
 upload `busy`, rename/move/mkdir, delete, restore and purge with the
-deleting device recorded, bad paths and frames, connection, rate and idle
-limits. Not covered: the real virtual IP and tunnel, very large files,
-the cross-volume trash move, file symlinks when Windows refuses to create
+deleting device recorded, a running download cut by removing the share or
+the caller or by stopping the server, bad paths and frames, connection, rate and idle
+limits. Not covered: the real virtual IP and tunnel, multi-GB files,
+file symlinks when Windows refuses to create
 them (needs Developer Mode; the test says SKIPPED), OneDrive folders.
 
 ### `nexus-ports` Minecraft server status (P2-03)

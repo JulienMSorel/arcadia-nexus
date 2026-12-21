@@ -196,8 +196,15 @@ pub enum Request {
     /// Move an entry to the share's trash on this device. Answer:
     /// [`Reply::Deleted`].
     Delete { share: String, path: String },
-    /// The share's trash. Answer: [`Reply::Trash`].
-    TrashList { share: String },
+    /// The share's trash, newest first, in pages like [`Request::List`].
+    /// Answer: [`Reply::Trash`].
+    TrashList {
+        share: String,
+        #[serde(default)]
+        start: u32,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     /// Put a trashed item back at its original path, or at `to`. An
     /// existing entry there gives [`ErrorCode::AlreadyExists`]. Answer:
     /// [`Reply::Restored`].
@@ -253,7 +260,7 @@ impl Request {
             | Request::Rename { share, .. }
             | Request::Move { share, .. }
             | Request::Delete { share, .. }
-            | Request::TrashList { share }
+            | Request::TrashList { share, .. }
             | Request::TrashRestore { share, .. }
             | Request::TrashPurge { share, .. } => Some(share),
         }
@@ -378,6 +385,9 @@ pub enum Reply {
         trash_id: String,
     },
     Trash {
+        /// Items in the whole trash.
+        total: u32,
+        start: u32,
         items: Vec<TrashItem>,
     },
     Restored {
@@ -1333,7 +1343,9 @@ mod tests {
         ] {
             assert!(w.is_write(), "{}", w.op());
         }
-        assert!(!Request::TrashList { share: "s".into() }.is_write());
+        let list: Request = serde_json::from_str(r#"{"op":"trash_list","share":"s"}"#).unwrap();
+        assert!(!list.is_write());
+        assert_eq!(list.share(), Some("s"));
         assert_eq!(Request::Shares.share(), None);
     }
 

@@ -82,8 +82,8 @@ fn is_hidden(meta: &Metadata) -> bool {
     }
 }
 
-/// Marks a file hidden (Windows only; best effort).
-fn set_hidden(path: &Path) {
+/// Marks a file hidden or visible (Windows only; best effort).
+fn set_hidden(path: &Path, hidden: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -95,12 +95,17 @@ fn set_hidden(path: &Path) {
         unsafe {
             let attrs = GetFileAttributesW(wide.as_ptr());
             if attrs != INVALID_FILE_ATTRIBUTES {
-                SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN);
+                let attrs = if hidden {
+                    attrs | FILE_ATTRIBUTE_HIDDEN
+                } else {
+                    attrs & !FILE_ATTRIBUTE_HIDDEN
+                };
+                SetFileAttributesW(wide.as_ptr(), attrs);
             }
         }
     }
     #[cfg(not(windows))]
-    let _ = path;
+    let _ = (path, hidden);
 }
 
 fn unix_secs(meta: &Metadata) -> Option<i64> {
@@ -160,15 +165,23 @@ fn crosses_devices(e: &io::Error) -> bool {
 fn move_any(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
         Ok(()) => Ok(()),
-        Err(e) if crosses_devices(&e) => {
-            if let Err(e) = copy_tree(from, to) {
-                let _ = remove_any(to);
-                return Err(e);
-            }
-            remove_any(from)
-        }
+        Err(e) if crosses_devices(&e) => copy_move(from, to),
         Err(e) => Err(e),
     }
+}
+
+/// The move between volumes. The copy is made under a hidden partial name
+/// and renamed when complete, so `to` never exists half copied. If the
+/// original cannot be removed afterwards, that is an error but the
+/// complete copy stays: nothing is lost.
+fn copy_move(from: &Path, to: &Path) -> io::Result<()> {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let staging = to.with_file_name(partial_name(&name));
+    if let Err(e) = copy_tree(from, &staging).and_then(|()| fs::rename(&staging, to)) {
+        let _ = remove_any(&staging);
+        return Err(e);
+    }
+    remove_any(from)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
@@ -541,7 +554,7 @@ impl ShareFs {
                 .truncate(true)
                 .open(&paths.partial)
                 .map_err(io_error)?;
-            set_hidden(&paths.partial);
+            set_hidden(&paths.partial, true);
             return Ok(file);
         }
         let have = fs::metadata(&paths.partial).map(|m| m.len()).unwrap_or(0);
@@ -584,7 +597,11 @@ impl ShareFs {
                 return Err(OpError::new(ErrorCode::AlreadyExists, "already exists"));
             }
         }
-        fs::rename(&paths.partial, &paths.target).map_err(io_error)?;
+        set_hidden(&paths.partial, false);
+        if let Err(e) = fs::rename(&paths.partial, &paths.target) {
+            set_hidden(&paths.partial, true);
+            return Err(io_error(e));
+        }
         Ok((size, sha))
     }
 
@@ -684,49 +701,23 @@ impl ShareFs {
             .map_err(|e| OpError::new(ErrorCode::Io, e.to_string()))?;
         fs::write(&meta_path, json).map_err(io_error)?;
         if let Err(e) = move_any(&path, &item) {
-            let _ = fs::remove_file(&meta_path);
+            // A complete copy may be there even so (the original could not
+            // be removed, maybe only in part): then it must stay listed.
+            if fs::symlink_metadata(&item).is_err() {
+                let _ = fs::remove_file(&meta_path);
+            }
             return Err(io_error(e));
         }
         Ok(id)
     }
 
-    fn read_meta(&self, meta_path: &Path) -> Option<TrashMeta> {
-        let bytes = fs::read(meta_path).ok()?;
-        serde_json::from_slice(&bytes).ok()
-    }
-
     /// The trash, newest first. Expired items are purged on the way.
     pub fn trash_list(&self, now: i64) -> OpResult<Vec<TrashItem>> {
-        let mut items = Vec::new();
-        let dir = match fs::read_dir(&self.trash) {
-            Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(items),
-            Err(e) => return Err(io_error(e)),
-        };
-        for item in dir.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            let Some(id) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let Ok((path, meta_path)) = self.trash_item(id) else {
-                continue;
-            };
-            let Some(meta) = self.read_meta(&meta_path) else {
-                continue;
-            };
-            if fs::symlink_metadata(&path).is_err() {
-                let _ = fs::remove_file(&meta_path);
-                continue;
-            }
-            if meta.expired(now) {
-                let _ = remove_any(&path);
-                let _ = fs::remove_file(&meta_path);
-                continue;
-            }
-            items.push(meta.item(id));
+        match scan_trash(&self.trash, now) {
+            Ok((items, _)) => Ok(items),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(io_error(e)),
         }
-        items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(b.id.cmp(&a.id)));
-        Ok(items)
     }
 
     /// Puts an item back at its original path or at `to`; never over an
@@ -734,8 +725,7 @@ impl ShareFs {
     /// created again.
     pub fn trash_restore(&self, id: &str, to: Option<&RelPath>) -> OpResult<RelPath> {
         let (item, meta_path) = self.trash_item(id)?;
-        let meta = self
-            .read_meta(&meta_path)
+        let meta = read_meta(&meta_path)
             .filter(|_| fs::symlink_metadata(&item).is_ok())
             .ok_or_else(|| OpError::new(ErrorCode::NotFound, "no such trash item"))?;
         let target = match to {
@@ -804,19 +794,57 @@ impl ShareFs {
             }
         }
     }
+}
 
-    /// Purges the items older than 30 days; how many went.
-    pub fn purge_expired(&self, now: i64) -> u32 {
-        let before = fs::read_dir(&self.trash)
-            .map(|d| {
-                d.flatten()
-                    .filter(|i| i.path().extension().is_some_and(|e| e == "json"))
-                    .count()
-            })
-            .unwrap_or(0);
-        let after = self.trash_list(now).map(|l| l.len()).unwrap_or(before);
-        u32::try_from(before.saturating_sub(after)).unwrap_or(0)
+fn read_meta(meta_path: &Path) -> Option<TrashMeta> {
+    let bytes = fs::read(meta_path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The items in one share's trash folder, newest first, and how many
+/// expired ones were purged. An item whose file is not there (yet: another
+/// request may be moving it in) is skipped, never forgotten.
+fn scan_trash(dir: &Path, now: i64) -> io::Result<(Vec<TrashItem>, u32)> {
+    let mut items = Vec::new();
+    let mut purged = 0;
+    for file in fs::read_dir(dir)?.flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_suffix(".json")
+            .filter(|id| is_valid_trash_id(id))
+        else {
+            continue;
+        };
+        let (item, meta_path) = (dir.join(id), file.path());
+        let Some(meta) = read_meta(&meta_path) else {
+            continue;
+        };
+        let present = fs::symlink_metadata(&item).is_ok();
+        if meta.expired(now) {
+            // Kept for the next round if something still holds it open.
+            if !present || remove_any(&item).is_ok() {
+                let _ = fs::remove_file(&meta_path);
+                purged += 1;
+            }
+        } else if present {
+            items.push(meta.item(id));
+        }
     }
+    items.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then(b.id.cmp(&a.id)));
+    Ok((items, purged))
+}
+
+/// Purges the items older than 30 days in every share's trash, also of
+/// shares that were removed or whose folder is missing; how many went.
+pub fn purge_expired(trash_base: &Path, now: i64) -> u32 {
+    let Ok(shares) = fs::read_dir(trash_base) else {
+        return 0;
+    };
+    shares
+        .flatten()
+        .filter_map(|dir| scan_trash(&dir.path(), now).ok())
+        .map(|(_, purged)| purged)
+        .sum()
 }
 
 /// Checks a SHA-256 given by a caller.
@@ -953,6 +981,7 @@ mod tests {
             b"abcdef"
         );
         assert!(!paths.partial.exists());
+        assert!(!f.fs.stat(&target).unwrap().hidden, "visible in Explorer");
 
         // Existing file: refused without overwrite, replaced with it.
         f.fs.open_partial(&paths, 0)
@@ -1118,8 +1147,21 @@ mod tests {
         assert!(f.fs.trash_list(1_000).unwrap().is_empty());
         f.fs.delete(&rel("sub"), None, 1_000).unwrap();
         let keep = nexus_core::files::TRASH_KEEP_SECS;
-        assert_eq!(f.fs.purge_expired(1_000 + keep - 1), 0);
-        assert_eq!(f.fs.purge_expired(1_000 + keep), 1);
+        // Purging needs only the trash folder: the share may be gone.
+        let base = f.fs.trash.parent().unwrap();
+        assert_eq!(purge_expired(base, 1_000 + keep - 1), 0);
+        assert_eq!(purge_expired(base, 1_000 + keep), 1);
+        assert_eq!(purge_expired(&base.join("nowhere"), 0), 0);
+
+        // An item still being moved in is not listed, and not forgotten.
+        fs::write(f.share_dir.join("c.txt"), b"c").unwrap();
+        let id = f.fs.delete(&rel("c.txt"), None, 1_000).unwrap();
+        let (item, _) = f.fs.trash_item(&id).unwrap();
+        fs::rename(&item, item.with_extension("moving")).unwrap();
+        assert!(f.fs.trash_list(1_000).unwrap().is_empty());
+        fs::rename(item.with_extension("moving"), &item).unwrap();
+        assert_eq!(f.fs.trash_list(1_000).unwrap().len(), 1);
+        f.fs.trash_purge(None).unwrap();
         assert!(f.fs.trash_list(0).unwrap().is_empty());
 
         assert_eq!(
@@ -1271,6 +1313,41 @@ mod tests {
         let share = Share::new("s", "S", link.to_string_lossy());
         let fs = ShareFs::open(&share, &dir.path().join("trash"), &[]).unwrap();
         assert_eq!(fs.stat(&rel("x.txt")).unwrap().size, 1);
+    }
+
+    #[test]
+    fn moves_between_volumes_copy_everything() {
+        // The copy path itself, then a real move from the temp folder to
+        // the build folder, which on some PCs is another drive.
+        let dir = tempfile::tempdir().unwrap();
+        let build = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        type Move = fn(&Path, &Path) -> io::Result<()>;
+        for (to_dir, mv) in [
+            (dir.path(), copy_move as Move),
+            (build.path(), move_any as Move),
+        ] {
+            let from = dir.path().join("from");
+            fs::create_dir_all(from.join("deep")).unwrap();
+            fs::write(from.join("deep").join("x.bin"), b"content").unwrap();
+            let secret = dir.path().join("secret");
+            fs::create_dir_all(&secret).unwrap();
+            fs::write(secret.join("s.txt"), b"s").unwrap();
+            make_dir_link(&secret, &from.join("link"));
+            let to = to_dir.join("moved");
+            mv(&from, &to).unwrap();
+            assert!(!from.exists());
+            assert_eq!(fs::read(to.join("deep").join("x.bin")).unwrap(), b"content");
+            assert!(secret.join("s.txt").exists(), "links are not followed");
+            assert_eq!(
+                fs::read_dir(to_dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|i| is_internal_name(&i.file_name().to_string_lossy()))
+                    .count(),
+                0,
+                "no staging copy left"
+            );
+        }
     }
 
     #[test]

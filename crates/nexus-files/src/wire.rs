@@ -79,12 +79,26 @@ mod tests {
     fn frames_round_trip_on_a_stream() {
         let mut buf = Vec::new();
         write_frame(&mut buf, &Request::Shares, MAX_REQUEST_FRAME).unwrap();
-        write_frame(&mut buf, &Request::TrashList { share: "a".into() }, 100).unwrap();
+        write_frame(
+            &mut buf,
+            &Request::UploadCancel {
+                share: "a".into(),
+                path: "b".into(),
+            },
+            100,
+        )
+        .unwrap();
         let mut r = &buf[..];
         let a: Request = read_frame(&mut r, MAX_REQUEST_FRAME).unwrap();
         let b: Request = read_frame(&mut r, MAX_REQUEST_FRAME).unwrap();
         assert_eq!(a, Request::Shares);
-        assert_eq!(b, Request::TrashList { share: "a".into() });
+        assert_eq!(
+            b,
+            Request::UploadCancel {
+                share: "a".into(),
+                path: "b".into()
+            }
+        );
         assert!(matches!(
             read_frame::<Request>(&mut r, MAX_REQUEST_FRAME),
             Err(ReadError::Closed)

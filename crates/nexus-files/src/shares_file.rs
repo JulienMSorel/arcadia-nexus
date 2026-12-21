@@ -18,7 +18,9 @@ pub fn path_in(data_dir: &Path) -> PathBuf {
 
 /// Reads `shares.toml`, upgrading it in memory. A missing file is an empty
 /// list at the current version (nothing to save). If the upgrade changed
-/// something, the file is rewritten at once (CLAUDE.md rule 5).
+/// something, the file is rewritten at once (CLAUDE.md rule 5), unless
+/// entries were left out (`dropped`): then it stays as it is, so nothing
+/// Greg wrote is lost before he sees it.
 pub fn load(path: &Path) -> io::Result<SharesLoaded> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -33,7 +35,7 @@ pub fn load(path: &Path) -> io::Result<SharesLoaded> {
         Err(e) => return Err(e),
     };
     let loaded = parse_shares(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if loaded.needs_save() {
+    if loaded.needs_save() && loaded.dropped.is_empty() {
         save(path, &loaded.config)?;
     }
     Ok(loaded)
@@ -76,6 +78,16 @@ mod tests {
         let again = load(&path).unwrap();
         assert_eq!(again.from_version, SHARES_DEFAULTS_VERSION);
         assert_eq!(again.config, loaded.config);
+    }
+
+    #[test]
+    fn a_file_with_unusable_entries_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        let text = "[[shares]]\nid = \"Bad Id\"\npath = \"D:/x\"\n";
+        fs::write(&path, text).unwrap();
+        assert_eq!(load(&path).unwrap().dropped.len(), 1);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

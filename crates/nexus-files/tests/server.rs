@@ -6,7 +6,7 @@
 mod common;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -143,6 +143,14 @@ fn code(response: Response) -> ErrorCode {
     match response {
         Response::Error(e) => e.code,
         Response::Ok(reply) => panic!("expected an error, got {reply:?}"),
+    }
+}
+
+fn trash_list(share: &str) -> Request {
+    Request::TrashList {
+        share: share.into(),
+        start: 0,
+        limit: None,
     }
 }
 
@@ -284,7 +292,7 @@ fn read_only_share_refuses_every_write() {
     assert_eq!(fs::read(s.ro.join("readme.txt")).unwrap(), b"read only");
     assert!(!s.ro.join("dir").exists());
     assert_eq!(c.read("ro", "readme.txt", 0, None).unwrap(), b"read only");
-    let Reply::Trash { items } = c.ok(&Request::TrashList { share: share() }) else {
+    let Reply::Trash { items, .. } = c.ok(&trash_list("ro")) else {
         panic!()
     };
     assert!(items.is_empty());
@@ -459,7 +467,7 @@ fn mkdir_rename_move_delete_and_restore() {
         0,
         "nothing left in the share"
     );
-    let Reply::Trash { items } = c.ok(&Request::TrashList { share: "rw".into() }) else {
+    let Reply::Trash { items, .. } = c.ok(&trash_list("rw")) else {
         panic!()
     };
     assert_eq!(items.len(), 1);
@@ -532,7 +540,7 @@ fn mkdir_rename_move_delete_and_restore() {
         }),
         Reply::Purged { count: 1 }
     );
-    let Reply::Trash { items } = c.ok(&Request::TrashList { share: "rw".into() }) else {
+    let Reply::Trash { items, .. } = c.ok(&trash_list("rw")) else {
         panic!()
     };
     assert!(items.is_empty());
@@ -676,18 +684,54 @@ fn junction_out_of_the_share_is_refused_over_the_wire() {
 }
 
 #[test]
-fn never_binds_to_every_address() {
+fn binds_only_to_a_virtual_ip() {
     let dir = tempfile::tempdir().unwrap();
-    let result = start(
-        ServerOptions {
-            bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-            trash_dir: dir.path().join("trash"),
-            protected: vec![],
-            limits: Limits::default(),
-        },
-        AllowedCallers::default(),
-        SharedShares::default(),
-        Arc::new(|_| {}),
-    );
-    assert!(result.is_err());
+    // Every address, a home LAN address.
+    for ip in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(192, 168, 1, 10)] {
+        let result = start(
+            ServerOptions {
+                bind: SocketAddrV4::new(ip, 0),
+                trash_dir: dir.path().join("trash"),
+                protected: vec![],
+                limits: Limits::default(),
+            },
+            AllowedCallers::default(),
+            SharedShares::default(),
+            Arc::new(|_| {}),
+        );
+        let kind = result.err().expect("refused").kind();
+        assert_eq!(kind, std::io::ErrorKind::InvalidInput);
+    }
+}
+
+/// Runs a long download, does `end` in the middle and expects the rest
+/// never to arrive.
+fn download_is_cut_by(end: impl FnOnce(&mut Option<Setup>)) {
+    let Some(s) = setup() else { return };
+    let size = 64 * 1024 * 1024u64;
+    let file = fs::File::create(s.rw.join("huge.bin")).unwrap();
+    file.set_len(size).unwrap();
+    drop(file);
+    let mut c = s.owner();
+    let answer = c.call(&Request::Read {
+        share: "rw".into(),
+        path: "huge.bin".into(),
+        offset: 0,
+        length: None,
+    });
+    assert!(matches!(answer, Response::Ok(Reply::Data { length, .. }) if length == size));
+    let mut some = [0u8; 1000];
+    c.stream.read_exact(&mut some).unwrap();
+    let mut s = Some(s);
+    end(&mut s);
+    let mut rest = Vec::new();
+    let _ = c.stream.read_to_end(&mut rest);
+    assert!((rest.len() as u64) < size - 1000, "the transfer went on");
+}
+
+#[test]
+fn removing_the_share_or_caller_or_stopping_cuts_a_running_transfer() {
+    download_is_cut_by(|s| s.as_ref().unwrap().shares.set(vec![]));
+    download_is_cut_by(|s| s.as_ref().unwrap().callers.set(Default::default()));
+    download_is_cut_by(|s| drop(s.take()));
 }

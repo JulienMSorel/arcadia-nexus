@@ -18,11 +18,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexus_core::files::{
-    Caller, ErrorCode, Reply, Request, Response, Share, ShareInfo, MAGIC, MAX_REQUEST_FRAME,
-    MAX_RESPONSE_FRAME, PROTOCOL_VERSION,
+    Caller, ErrorCode, Reply, Request, Response, Share, ShareInfo, MAGIC, MAX_LIST_PAGE,
+    MAX_REQUEST_FRAME, MAX_RESPONSE_FRAME, PROTOCOL_VERSION,
 };
+use nexus_core::vip::is_device_ip;
 
-use crate::fsops::{check_sha256, OpError, OpResult, ShareFs};
+use crate::fsops::{check_sha256, purge_expired, OpError, OpResult, ShareFs};
 use crate::limits::{Counters, Limits};
 use crate::wire::{read_frame, read_magic, write_frame, ReadError};
 
@@ -191,7 +192,7 @@ pub type Notify = Arc<dyn Fn(ServerEvent) + Send + Sync>;
 /// A running server; stops when dropped.
 pub struct FileServer {
     addr: SocketAddrV4,
-    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -200,15 +201,15 @@ impl FileServer {
         self.addr
     }
 
-    /// Stops accepting and waits for the accept loop (open connections end
-    /// on their own: they see the closed listener only at their next
-    /// timeout, but every request re-checks the caller and share).
+    /// Stops accepting and waits for the accept loop. Open connections
+    /// serve nothing more: a running transfer stops at its next block, an
+    /// idle connection closes at its next request or timeout.
     pub fn shutdown(mut self) {
         self.stop_now();
     }
 
     fn stop_now(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -222,6 +223,7 @@ impl Drop for FileServer {
 }
 
 struct Shared {
+    stop: AtomicBool,
     own_ip: Ipv4Addr,
     callers: AllowedCallers,
     shares: SharedShares,
@@ -238,7 +240,23 @@ impl Shared {
     fn counters(&self) -> std::sync::MutexGuard<'_, Counters> {
         self.counters.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    /// May this transfer go on? Checked for every block, so stopping the
+    /// server, removing the caller, or removing or changing the share ends
+    /// a long transfer at once.
+    fn still_serving(&self, ip: Ipv4Addr, share: &Share) -> Result<(), Failure> {
+        if self.stop.load(Ordering::SeqCst)
+            || self.callers.get(ip).is_none()
+            || self.shares.get(&share.id).as_ref() != Some(share)
+        {
+            return Err(Failure::Fatal("no longer served".into()));
+        }
+        Ok(())
+    }
 }
+
+/// Bytes moved between two checks of a running transfer.
+const BLOCK: usize = 64 * 1024;
 
 /// How often expired trash items are purged.
 const PURGE_EVERY: Duration = Duration::from_secs(60 * 60);
@@ -253,10 +271,11 @@ pub fn start(
     shares: SharedShares,
     notify: Notify,
 ) -> io::Result<FileServer> {
-    if options.bind.ip().is_unspecified() {
+    // Loopback is for tests: no other device can reach it.
+    if !is_device_ip(*options.bind.ip()) && !options.bind.ip().is_loopback() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the file service binds to the virtual IP only, never 0.0.0.0",
+            "the file service binds to the virtual IP only",
         ));
     }
     let listener = TcpListener::bind(options.bind)?;
@@ -266,6 +285,7 @@ pub fn start(
         SocketAddr::V6(_) => return Err(io::Error::other("bound to IPv6")),
     };
     let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
         own_ip: *addr.ip(),
         callers,
         shares,
@@ -276,18 +296,16 @@ pub fn start(
         uploads: Mutex::new(HashSet::new()),
         notify,
     });
-    let stop = Arc::new(AtomicBool::new(false));
     let thread = {
-        let stop = stop.clone();
         let shared = shared.clone();
         thread::Builder::new()
             .name("nexus-files-accept".into())
-            .spawn(move || accept_loop(listener, shared, stop))?
+            .spawn(move || accept_loop(listener, shared))?
     };
     (shared.notify)(ServerEvent::Listening(addr));
     Ok(FileServer {
         addr,
-        stop,
+        shared,
         thread: Some(thread),
     })
 }
@@ -300,21 +318,15 @@ fn now_secs() -> i64 {
 }
 
 fn purge_all(shared: &Shared) {
-    let now = now_secs();
-    let mut count = 0;
-    for share in shared.shares.all() {
-        if let Ok(fs) = ShareFs::open(&share, &shared.trash_dir, &shared.protected) {
-            count += fs.purge_expired(now);
-        }
-    }
+    let count = purge_expired(&shared.trash_dir, now_secs());
     if count > 0 {
         (shared.notify)(ServerEvent::Purged { count });
     }
 }
 
-fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     let mut next_purge = Instant::now();
-    while !stop.load(Ordering::SeqCst) {
+    while !shared.stop.load(Ordering::SeqCst) {
         if Instant::now() >= next_purge {
             purge_all(&shared);
             next_purge = Instant::now() + PURGE_EVERY;
@@ -444,8 +456,10 @@ fn serve(mut stream: TcpStream, ip: Ipv4Addr, shared: &Shared) -> Result<(), Str
         stream
             .set_read_timeout(Some(limits.io_timeout))
             .map_err(|e| e.to_string())?;
-        // The peers list may have changed since the connection opened.
-        let Some(caller) = shared.callers.get(ip) else {
+        // The peers list may have changed since the connection opened, or
+        // the server stopped.
+        let stopped = shared.stop.load(Ordering::SeqCst);
+        let Some(caller) = shared.callers.get(ip).filter(|_| !stopped) else {
             let _ = stream.shutdown(Shutdown::Both);
             return Err("caller no longer allowed".into());
         };
@@ -602,28 +616,33 @@ fn handle(
             offset,
             length,
             ..
-        } => return read(stream, &fs, &parse(&path)?, offset, length),
+        } => {
+            let go_on = || shared.still_serving(ip, &share);
+            return read(stream, &fs, &parse(&path)?, offset, length, go_on);
+        }
         Request::UploadStatus { path, .. } => Reply::UploadStatus {
             partial: fs.partial_size(&parse(&path)?)?,
         },
         Request::Write {
-            share,
             path,
             offset,
             length,
             finish,
             overwrite,
             sha256,
+            ..
         } => {
             let upload = Upload {
-                share,
                 offset,
                 length,
                 finish,
                 overwrite,
                 sha256,
             };
-            return write(stream, &fs, &parse(&path)?, upload, shared);
+            let rel = parse(&path)?;
+            let _lock = lock_upload(shared, &share.id, &rel)?;
+            let go_on = || shared.still_serving(ip, &share);
+            return write(stream, &fs, &rel, upload, go_on);
         }
         Request::UploadCancel { share, path } => {
             let rel = parse(&path)?;
@@ -646,9 +665,19 @@ fn handle(
         Request::Delete { path, .. } => Reply::Deleted {
             trash_id: fs.delete(&parse(&path)?, Some(caller.clone()), now_secs())?,
         },
-        Request::TrashList { .. } => Reply::Trash {
-            items: fs.trash_list(now_secs())?,
-        },
+        Request::TrashList { start, limit, .. } => {
+            let items = fs.trash_list(now_secs())?;
+            let limit = limit.unwrap_or(MAX_LIST_PAGE).min(MAX_LIST_PAGE);
+            Reply::Trash {
+                total: u32::try_from(items.len()).unwrap_or(u32::MAX),
+                start,
+                items: items
+                    .into_iter()
+                    .skip(start as usize)
+                    .take(limit as usize)
+                    .collect(),
+            }
+        }
         Request::TrashRestore { id, to, .. } => {
             let to = to.as_deref().map(parse).transpose()?;
             Reply::Restored {
@@ -669,8 +698,9 @@ fn read(
     rel: &nexus_core::files::RelPath,
     offset: u64,
     length: Option<u64>,
+    go_on: impl Fn() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
-    let plan = fs.read(rel, offset, length)?;
+    let mut plan = fs.read(rel, offset, length)?;
     let reply = Reply::Data {
         offset: plan.offset,
         length: plan.length,
@@ -678,19 +708,28 @@ fn read(
         modified: plan.modified,
     };
     send(stream, &Response::Ok(reply)).map_err(fatal)?;
-    let mut file = plan.file.take(plan.length);
-    let sent = io::copy(&mut file, stream).map_err(fatal)?;
-    if sent != plan.length {
-        // The file shrank while we sent it: the stream cannot be kept in
-        // step, so the client sees a short read and a closed connection.
-        return Err(Failure::Fatal("the file changed while being read".into()));
+    let mut remaining = plan.length;
+    let mut buf = vec![0u8; BLOCK];
+    while remaining > 0 {
+        go_on()?;
+        let want = remaining.min(BLOCK as u64) as usize;
+        let n = match plan.file.read(&mut buf[..want]) {
+            // The file shrank while we sent it: the stream cannot be kept
+            // in step, so the client sees a short read and a closed
+            // connection.
+            Ok(0) => return Err(Failure::Fatal("the file changed while being read".into())),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(fatal(e)),
+        };
+        stream.write_all(&buf[..n]).map_err(fatal)?;
+        remaining -= n as u64;
     }
     stream.flush().map_err(fatal)?;
     Ok(())
 }
 
 struct Upload {
-    share: String,
     offset: u64,
     length: u64,
     finish: bool,
@@ -719,14 +758,18 @@ fn write(
     fs: &ShareFs,
     rel: &nexus_core::files::RelPath,
     upload: Upload,
-    shared: &Shared,
+    go_on: impl Fn() -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     check_sha256(upload.sha256.as_deref())?;
     if upload.offset.checked_add(upload.length).is_none() {
         return Err(OpError::new(ErrorCode::TooLarge, "offset + length overflows").into());
     }
-    let _lock = lock_upload(shared, &upload.share, rel)?;
     let paths = fs.upload_paths(rel)?;
+    if upload.finish && !upload.overwrite && paths.target.exists() {
+        // Say so before the client sends everything (checked again at the
+        // end).
+        return Err(OpError::new(ErrorCode::AlreadyExists, "already exists").into());
+    }
     let mut file = fs.open_partial(&paths, upload.offset)?;
     send(
         stream,
@@ -739,8 +782,9 @@ fn write(
     // Copy exactly `length` bytes; whatever arrives is kept, so a cut
     // connection can resume from the partial size.
     let mut remaining = upload.length;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; BLOCK];
     while remaining > 0 {
+        go_on()?;
         let want = remaining.min(buf.len() as u64) as usize;
         let n = match stream.read(&mut buf[..want]) {
             Ok(0) => {
