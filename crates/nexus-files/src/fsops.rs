@@ -83,7 +83,7 @@ fn is_hidden(meta: &Metadata) -> bool {
 }
 
 /// Marks a file hidden or visible (Windows only; best effort).
-fn set_hidden(path: &Path, hidden: bool) {
+pub(crate) fn set_hidden(path: &Path, hidden: bool) {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
