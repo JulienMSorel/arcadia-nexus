@@ -207,6 +207,7 @@ mod tests {
                     "join.",
                     "uninstall.",
                     "minecraft.",
+                    "files.",
                 ];
                 if window.iter().any(|p| key.starts_with(p)) {
                     text.push_str(&value);

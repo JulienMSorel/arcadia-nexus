@@ -37,8 +37,10 @@ pub enum Icon {
     Copy,
     /// An isometric block: the guest's "Servidor de Minecraft" card.
     Cube,
-    /// A padlock: the guest's "only this port" note.
+    /// A padlock: the guest's "only this port" note, a read-only share.
     Lock,
+    /// A pencil: a share other devices may change.
+    Pencil,
 }
 
 impl Icon {
@@ -187,6 +189,19 @@ impl Icon {
                 },
                 Line(lock_shackle()),
             ],
+            Icon::Pencil => vec![
+                line(&[(12.0, 20.0), (21.0, 20.0)]),
+                Closed(vec![
+                    (16.5, 3.5),
+                    (18.0, 2.9),
+                    (19.5, 3.5),
+                    (20.1, 5.0),
+                    (19.5, 6.5),
+                    (7.0, 19.0),
+                    (3.0, 20.0),
+                    (4.0, 16.0),
+                ]),
+            ],
         }
     }
 }
@@ -315,6 +330,7 @@ mod tests {
             Icon::Copy,
             Icon::Cube,
             Icon::Lock,
+            Icon::Pencil,
         ] {
             let shapes = icon.shapes();
             assert!(!shapes.is_empty());

@@ -510,7 +510,7 @@ fn label(app: &JoinApp, ui: &Ui, text: &str, x: f32, y: f32, w: f32) -> f32 {
 }
 
 /// The frame of a text field: the darkest fill, a 1 px border in `border`.
-fn field_frame(theme: &Theme, border: Color32, margin: Margin) -> egui::Frame {
+pub(super) fn field_frame(theme: &Theme, border: Color32, margin: Margin) -> egui::Frame {
     egui::Frame::NONE
         .fill(c(theme.title_bar))
         .stroke(Stroke::new(1.0, border))
@@ -518,7 +518,7 @@ fn field_frame(theme: &Theme, border: Color32, margin: Margin) -> egui::Frame {
         .inner_margin(margin)
 }
 
-fn focus_ring(ui: &Ui, theme: &Theme, response: &Response) {
+pub(super) fn focus_ring(ui: &Ui, theme: &Theme, response: &Response) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             response.rect.expand(2.0),

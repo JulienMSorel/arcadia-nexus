@@ -455,6 +455,12 @@ fn run_step(
         Step::InstallService { exe } => {
             run_installed(exe, &["service", "install"], lang).map_err(fail)
         }
+        Step::AllowFiles { exe } => {
+            // Without it only the shared folders are out of reach, and the
+            // Files screen says so.
+            let _ = crate::files::firewall::allow(exe);
+            Ok(())
+        }
         Step::StartService { exe } => run_installed(exe, &["service", "start"], lang).map_err(fail),
         Step::Shortcut { link, target } => {
             // Not worth failing an install that works: the app is in
@@ -660,6 +666,8 @@ fn uninstall(t: &Texts, delete_data: bool, result: &Path) -> StepResult {
         delete_data,
         paths: pc,
     };
+    // Also when the service was removed by hand.
+    crate::files::firewall::remove();
     for step in uninstall_plan(&facts) {
         match step {
             UninstallStep::RemoveService => {

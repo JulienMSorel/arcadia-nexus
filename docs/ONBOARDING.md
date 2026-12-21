@@ -52,7 +52,7 @@ Arcadia Nexus joins your devices in one private network from any network
 |------|----------|------|
 | 41641 | UDP | WireGuard on every device (direct paths only; never the relay) |
 | 8443 | TCP | Coordinator API and relay (TLS, `/v1/relay`) on the PC |
-| 41642 | TCP | File service (shared folders, P3-01) on every owner device, bound to its virtual IP only, inside the tunnel; never forwarded |
+| 41642 | TCP | File service (shared folders, P3-01, P3-03) on every owner device, bound to its virtual IP only, inside the tunnel; never forwarded. `service install` adds the Windows Firewall rule |
 
 Only the PC forwards these two ports on the router. The coordinator keeps
 a DuckDNS name pointed at the PC's public IP, checks TCP 8443 from
@@ -113,7 +113,7 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below). Later: client and transfer manager (P3-02) |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
-| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7) |
+| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7); runs the file service and has the Files screen (P3-03, section 6.10) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
@@ -645,8 +645,8 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   "Shared with you" on a guest's device) with virtual IP, path and
   latency or last seen; the detail panel shows connection (path,
   latency, transferred, encryption) and device cards and "Copy IP".
-  Files and Remote screen show "Coming in phase N"; Minecraft is
-  below (P2-06).
+  Remote screen shows "Coming in phase N"; Minecraft (P2-06) and Files
+  (P3-03) are below.
   The window reads `status.json` every 2 s and never writes the agent's
   files. Starting the exe again brings the running window forward (one
   window per Windows session). Started by a double click, it closes its
@@ -863,7 +863,8 @@ code into, and is joined, with a single administrator prompt.
      identical file is kept), or a `wintun.dll` found next to the
      downloaded exe copied;
   6. `ArcadiaNexus.exe service install` and `service start`, run from the
-     installed copy so the service points at Program Files;
+     installed copy so the service points at Program Files (an update of
+     an existing service adds the firewall rule instead, P3-03);
   7. Start menu shortcut for all users
      (`%ProgramData%\Microsoft\Windows\Start Menu\Programs\Arcadia Nexus.lnk`,
      made by a hidden `powershell.exe` with `WScript.Shell`; a failure
@@ -928,8 +929,8 @@ removed device, a removed or changed share, or a stopped server cuts
 even a long download at once. (The
 guest port filter, P2-01, also drops 41642 from guests.)
 
-**Shares** (`shares.toml` in the agent data folder; ACL and the
-"Carpetas" screen are P3-03's):
+**Shares** (`shares.toml` in the agent data folder; its ACL and the
+Files screen: P3-03, below):
 
 ```toml
 defaults_version = 1
@@ -1081,6 +1082,92 @@ the caller or by stopping the server, bad paths and frames, connection, rate and
 limits. Not covered: the real virtual IP and tunnel, multi-GB files,
 file symlinks when Windows refuses to create
 them (needs Developer Mode; the test says SKIPPED), OneDrive folders.
+
+### `nexus-app` shared folders: service and screen (P3-03)
+
+The agent (service or `run`) runs the `nexus-files` server, and the
+window's **Files** screen (owner devices only) edits what it shares. The
+code is in `crates/nexus-app/src/files/`, the screen in `gui/files.rs`.
+
+**Service** (`files::service`, its own thread). It opens TCP 41642 on the
+virtual IP once the adapter is up and only while this device is an owner;
+a failed bind is tried again every 3 s, and nothing here stops the agent.
+Every sync sets `AllowedCallers` to the owner peers. Before the first
+sync the roles come from `peers.json`, only if no normal user could have
+written it; otherwise nobody may connect. `shares.toml` is looked at
+twice a second, so a removed share stops at once, also in the middle of a
+download. The folders of the shares are checked again every 2 s.
+`ServerOptions.protected` always has the agent data folder, both Arcadia
+Nexus folders in ProgramData and Program Files, Windows, Program Files,
+ProgramData and every profile's AppData.
+
+**Who may change the list.** The service runs as SYSTEM, so whoever
+writes `shares.toml` can expose any folder. ProgramData lets every user
+create files and hands the creator full control. Therefore:
+
+- The service and the helper lock the agent data folder: owner
+  Administrators, no inheritance, SYSTEM and Administrators full control,
+  Users read and execute. `trash` is SYSTEM and Administrators only. A
+  link in place of the folder is refused.
+- `shares.toml` is written to a new temporary file **created with its own
+  access list** (owner Administrators; SYSTEM and Administrators full;
+  read for the accounts that can read `device.toml`) and then renamed, so
+  it never gets the folder's list.
+- Reading checks the open handle: a file whose owner is not
+  Administrators or SYSTEM, or that anybody else may write, is not used.
+  Nothing is shared then, and the reason is in `status.json` and in the
+  screen.
+- The window never writes. Each change starts
+  `ArcadiaNexus.exe shares add|set|remove|repair ...` with the `runas`
+  verb: one Windows permission prompt per change. The helper refuses to
+  work without elevation, uses only the data folder of the registered
+  service, resolves and checks the folder again, makes the id itself and
+  answers with its exit code. There is no pipe or control port.
+- Entries that could not be read block every change until "Clean up the
+  list" (`shares repair`), which keeps the old file as
+  `shares.toml.old-<time>`. After a file that anybody could have written,
+  the new list starts empty.
+- Re-running `join` needs an administrator terminal once the folder is
+  locked.
+
+**Folders that are refused** (`files::policy`, pure; run in the window,
+the helper and the service): drive roots, Windows, both Program Files,
+ProgramData, the app's own folders, `C:\Users`, a whole profile, AppData,
+anything that contains one of these, network paths and mapped drives,
+links and junctions anywhere in the path, files, and a folder that is
+already shared. A folder inside another share is allowed with a warning.
+
+**Ids.** A new id is the name's slug plus 6 random characters, never one
+in the list or in `trash`, so a new share never shows an old trash.
+
+**`status.json`** has a `files` block: `running` (`yes`, `guest`,
+`waiting`, `bind_failed`, `unprotected`), `detail`, `problem`, `dropped`,
+`firewall` and the shares (id, name, read-only, why one is not served).
+Every local user can read that file, so it has **no local paths**. The
+window reads those from `shares.toml`; an account that may not open it
+sees the names only.
+
+**Windows Firewall.** Inbound TCP is blocked by default on every profile,
+and a service never gets the "allow access" question, so 41642 needs a
+rule. `service install` adds "Arcadia Nexus file service" (inbound, allow,
+this exe, TCP 41642, local and remote address 100.64.0.0/16, any
+profile), `service uninstall` and the app's uninstall remove it, and the
+installer's update step adds it to a service from an older version. A
+service in another folder (Greg's deploy folder) from before P3-03 needs
+`service uninstall`, `service install` and `service start` once; the
+screen says when the rule is missing.
+
+**Screen.** "Browse" is P3-04's (a short note for now). "This computer
+shares" has the list ("Change", "Stop sharing" with a confirmation in the
+row, missing folders marked) and "Share a folder" (Windows' folder picker
+on its own thread, name, read-only preselected). Going from read-only to
+read and write asks first. A closed permission prompt changes nothing and
+keeps what was typed.
+
+Tests: the policy with known folders passed in, access lists (real ones
+on temp folders), the helper on temp folders, the service on 127.0.0.1,
+rows, form and texts. Not covered: elevation, the real ProgramData, the
+firewall rule and the folder picker (section 6.10).
 
 ### `nexus-ports` Minecraft server status (P2-03)
 
@@ -1799,6 +1886,49 @@ or the laptop joined as a guest) with 25565 on the PC, as in 6.7.
    `peers.json` without roles: until the first sync the peers only
    answer (fail closed), as before; from the next restart on, step 4
    holds.
+
+### 6.10 Share folders from the window (P3-03)
+
+Needs the PC and the laptop, both your own devices, with the service
+installed. The laptop's file browser is P3-04, so the laptop only checks
+that the port answers.
+
+1. Deploy the build on the PC. If the service was installed before this
+   version, in an administrator terminal: `ArcadiaNexus.exe service
+   uninstall`, `service install` (it says the firewall rule was added),
+   `service start`.
+2. `netsh advfirewall firewall show rule name="Arcadia Nexus file service"`
+   shows one rule: In, Allow, TCP 41642, both addresses 100.64.0.0/16.
+3. Open the window, **Files**. The tab "This computer shares" says that
+   no folder is shared, with no warning.
+4. "Choose..." opens Windows' picker and the window keeps responding.
+   Pick a test folder such as `D:\Test`. "Who will see it" lists your own
+   devices and no guest. Press "Share folder" and **decline** the prompt:
+   a short note, nothing changes, the form keeps its values. Press it
+   again and accept: the folder is in the list and the banner turns green.
+5. Type `C:\`, `C:\Windows`, `C:\Users\<you>` and `D:\Test` again: each
+   is refused with its reason and the button stays off.
+6. From the laptop, `Test-NetConnection 100.64.0.1 -Port 41642` succeeds.
+   From a guest it fails. On the PC's LAN address it fails too.
+7. "Change": pick "Read and write" and save. It asks first; accept both
+   questions and the badge changes. Change the name as well.
+8. In a terminal that is **not** elevated:
+   `Add-Content "$env:ProgramData\Arcadia Nexus\Agent\shares.toml" "x"` and
+   `New-Item "$env:ProgramData\Arcadia Nexus\Agent\test.txt"` both fail
+   with "access denied".
+   `icacls "$env:ProgramData\Arcadia Nexus\Agent"` shows full control for
+   SYSTEM and Administrators only, and read for Users.
+9. Rename `D:\Test` in Explorer: within a few seconds the row says the
+   folder is not found. Rename it back: it is shared again.
+10. As administrator, add an entry with `id = "Bad Id"` to
+    `shares.toml`. The screen says that one entry cannot be used and the
+    other buttons are off. "Clean up the list" keeps the good entries, and
+    `shares.toml.old-...` is next to the file.
+11. "Stop sharing", confirm, accept: the row goes away and the folder's
+    files are still there. Share the same folder again: its id in
+    `shares.toml` is a new one.
+12. On a guest's PC there is no "Files" in the navigation.
+13. Check the three themes in Settings, in Spanish and English.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 

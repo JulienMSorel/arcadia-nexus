@@ -525,6 +525,13 @@ fn an_update_stops_the_service_and_does_not_join_again() {
     let steps = install_plan(&f).unwrap();
     assert_eq!(steps[0], Step::StopService);
     assert!(!steps.contains(&Step::Join));
+    // An older version's service gets the firewall rule before it starts
+    // (`service install` adds it for a new one).
+    let at = |s: &Step| steps.iter().position(|x| x == s);
+    let rule = at(&Step::AllowFiles { exe: pc().exe }).expect("the rule");
+    assert!(Some(rule) < at(&Step::StartService { exe: pc().exe }));
+    let new = install_plan(&install_facts()).unwrap();
+    assert!(!new.iter().any(|s| matches!(s, Step::AllowFiles { .. })));
     assert!(!steps
         .iter()
         .any(|s| matches!(s, Step::InstallService { .. })));
