@@ -428,7 +428,8 @@ fn status_card(app: &mut App, ui: &mut Ui, cands: &[Target], probes: &[Probe], s
                 Pos2::new(right_x - 12.0, rect.center().y),
                 Vec2::splat(20.0),
             );
-            ui.put(sr, egui::Spinner::new().size(18.0).color(c(theme.accent)));
+            // Painted, not placed: placing it would move the cards below up.
+            egui::Spinner::new().color(c(theme.accent)).paint_at(ui, sr);
         }
         (None, _) => {}
     }
