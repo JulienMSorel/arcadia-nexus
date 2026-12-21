@@ -258,6 +258,10 @@ impl Shared {
 /// Bytes moved between two checks of a running transfer.
 const BLOCK: usize = 64 * 1024;
 
+/// How long a client may take to notice an error answer in the middle of
+/// what it sends.
+const DRAIN: Duration = Duration::from_secs(2);
+
 /// How often expired trash items are purged.
 const PURGE_EVERY: Duration = Duration::from_secs(60 * 60);
 
@@ -437,6 +441,7 @@ fn serve(mut stream: TcpStream, ip: Ipv4Addr, shared: &Shared) -> Result<(), Str
                     &mut stream,
                     &Response::error(ErrorCode::BadRequest, e.to_string()),
                 );
+                let _ = drain(&mut stream);
                 return Err(e.to_string());
             }
             Err(ReadError::Json(e)) => {
@@ -498,6 +503,26 @@ fn is_timeout(e: &io::Error) -> bool {
 
 fn send(stream: &mut TcpStream, response: &Response) -> io::Result<()> {
     write_frame(stream, response, MAX_RESPONSE_FRAME)
+}
+
+/// Before closing after an error answer while the client may still be
+/// sending: closing with bytes unread resets the connection, and the
+/// client would lose the answer. Ends when the client closes, or after
+/// [`DRAIN`].
+fn drain(stream: &mut TcpStream) -> io::Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    let end = Instant::now() + DRAIN;
+    let mut buf = vec![0u8; BLOCK];
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        if stream.read(&mut buf)? == 0 {
+            return Ok(());
+        }
+    }
 }
 
 enum Failure {
@@ -801,6 +826,7 @@ fn write(
         if let Err(e) = file.write_all(&buf[..n]) {
             // Out of step (the client is still sending): answer and close.
             let _ = send(stream, &Response::error(ErrorCode::Io, e.to_string()));
+            let _ = drain(stream);
             return Err(fatal(e));
         }
         remaining -= n as u64;
