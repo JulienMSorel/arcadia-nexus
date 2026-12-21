@@ -110,7 +110,7 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`), `files` (the file protocol's wire types and frames, `shares.toml` with `defaults_version`, `RelPath` path checks, `allowed_callers`; P3-01, section on `nexus-files`); no I/O |
 | `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, guest port filter on every device (P2-01), static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
-| `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below). Later: client and transfer manager (P3-02) |
+| `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below); the client `FileClient` and the transfer queue `TransferManager` (P3-02, section below) |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
 | `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7) |
@@ -893,7 +893,7 @@ shortcut and the uninstall on a real PC (section 6.7).
 Shared folders live on the device that shares them. Only Greg's own
 (owner) devices may use them; guests cannot even connect. Library only:
 P3-03 runs the server inside the agent service and edits the share list,
-P3-02 adds the client.
+the client is in the next section.
 
 **Who may connect.** The server listens on TCP **41642** bound to the
 device's **virtual IP** (`start` refuses any address outside
@@ -1063,6 +1063,126 @@ the caller or by stopping the server, bad paths and frames, connection, rate and
 limits. Not covered: the real virtual IP and tunnel, multi-GB files,
 file symlinks when Windows refuses to create
 them (needs Developer Mode; the test says SKIPPED), OneDrive folders.
+
+### `nexus-files` file client and transfer queue (P3-02)
+
+The other side of the file service: what the explorer (P3-04) uses. No
+window code here, and no texts: errors are codes with a stable
+`as_str()` name for the i18n keys.
+
+**`FileClient`** (module `client`): blocking calls for every request of
+the protocol, one device per client. Use it from a background thread
+(like the window's coordinator calls).
+
+```rust
+let mut c = FileClient::new(
+    SocketAddrV4::new(virtual_ip, files::DEFAULT_PORT),
+    ClientOptions { local_ip: Some(my_virtual_ip), ..Default::default() },
+);
+let shares = c.shares()?;
+let entries = c.list_all("fotos", "2026")?;   // or list(share, path, start, limit)
+let id = c.delete("fotos", "2026/x.jpg")?;    // trash id
+```
+
+- It connects at the first request, keeps the connection and connects
+  again by itself when the server closed an idle one. A `rate_limited`
+  request is repeated after 250 ms (up to 20 times).
+- Set `local_ip` to this device's virtual IP: without the tunnel the
+  connection then fails instead of going out to whoever holds
+  `100.64.0.x` on the network around (carrier NAT uses that range).
+- `cancel_token().cancel()`, from any thread, ends a waiting call at once
+  (only a connection attempt runs to its 10 s timeout); give the client a
+  new token with `set_cancel_token` to go on. Timeouts: connect 10 s,
+  answers and pauses inside a stream 30 s, `hash`, the end of an upload,
+  delete, restore and purge 2 h (the server reads or copies whole files);
+  TCP keepalive ends those after about a minute and a half if the device
+  is gone.
+- `ClientError`: `Server { code, message }` (`message` only for logs),
+  `Network(Connect | NotAccepted | TimedOut | Closed)`,
+  `Protocol(Greeting | BadFrame | Unexpected | BadName |
+  TooManyEntries)`, `InvalidPath`, `Local(..)`, `SourceTooShort`,
+  `Cancelled`. `NotAccepted` means the device closed the connection
+  before greeting: this device is not in its list of owners (yet).
+- The server is not trusted: frames over `MAX_RESPONSE_FRAME`, listings
+  over 100 000 entries, names, paths and ids that break the protocol's
+  rules, and lengths that do not fit are `Protocol` errors. No name
+  reaches a local path unchecked.
+
+**`TransferManager`** (module `transfer`): the queue. Every method
+returns at once; the work happens in threads.
+
+```rust
+let transfers = TransferManager::start(ManagerOptions { client, ..Default::default() },
+    Arc::new(move |_event| ctx.request_repaint()))?;
+let id = transfers.download(Download { device, share, path, kind, into, conflict })?;
+let id = transfers.upload(Upload { device, share, into, local, conflict })?;
+for t in transfers.snapshot() { /* TransferView: state, done, total, speed, time_left... */ }
+transfers.pause(id); // resume, cancel, retry, resolve, remove, remove_finished, pause_all, resume_all
+```
+
+- States: `Queued`, `Running`, `Verifying`, `Paused`, `Retrying(code)`
+  (with `retry_in`), `Done` (`skipped` if nothing was done),
+  `Failed(code)`, `Cancelled`. A command changes the state at once; the
+  worker stops a moment later and its slot is free then.
+- A folder is one entry with the totals of its files (`files`,
+  `children(id)`); commands on it act on all its files. Its folders are
+  created first, also the empty ones. `left_out` counts what could not be
+  included (links, names the protocol does not allow, unreadable
+  folders). At most 100 000 entries.
+- `Conflict` says what to do when the target exists, here or on the
+  server: `Ask` (fails with `AlreadyExists`; ask, then
+  `resolve(id, choice)`, on a folder for all its files at once),
+  `Replace`, `KeepBoth` (`photo (2).jpg`; a folder gets a new name as a
+  whole), `Skip`. Folders are merged otherwise. The last look is atomic:
+  a file that appears during the transfer is not replaced either.
+- Downloads go to a hidden `.<name>.nexus-part` next to the target, are
+  flushed, compared with the server's `hash` and renamed. They go on
+  after a cut by range, after checking that size and time of the remote
+  file are the same; otherwise they start again. A mismatch removes the
+  partial: `HashMismatch`.
+- Uploads go on from `upload_status` (also after closing the app), hash
+  the local file while sending, check that its size and time did not
+  change, and finish with an empty `write` that carries the SHA-256. On
+  `hash_mismatch` they start from 0 once. If the answer to that last
+  request is lost, the next try recognises its own file by its hash.
+- A file that keeps changing is started again 3 times
+  (`RemoteChanging`, `LocalChanging`).
+- Network errors: 1, 2, 4... 30 s, for ever if the device cannot be
+  reached; ten failures in a row that connected but moved nothing are
+  final. The pause holds the whole device, so a long queue does not fail
+  file by file. `busy` is retried too.
+- 2 transfers per device at once, one connection each.
+- Cancel (and removing a failed transfer) deletes the local partial and
+  calls `upload_cancel`, for about a minute if the device cannot be
+  reached; after that the server's hidden partial stays until the same
+  upload is made again. Cancelling in the last moment of an upload may
+  come too late: then the file is there.
+- The callback gets `TransferEvent::Changed(view)` at every new state and
+  at most 5 times per second for progress, `Removed(id)`; it runs on the
+  queue's thread, so it should only wake the window.
+- The queue lives as long as the `TransferManager`. Dropping it stops
+  everything (it may take up to 3 s if a worker is just connecting) and
+  removes local partials. After a crash a hidden partial can stay; the
+  same download overwrites it.
+
+Two Windows findings, for whoever writes socket code here: `shutdown`
+from another thread does not wake a blocked `recv` or `send`
+(`CancelIoEx` does), and on a `try_clone` of a socket that connected with
+a timeout it sometimes fails with "not connected" (share the stream in an
+`Arc` instead).
+
+The server changed in one point: after an error answer in the middle of
+an upload (disk full) or to an unreadable frame, it reads on for up to
+2 s before it closes. Closing with unread bytes reset the connection, and
+the client lost the reason.
+
+Tests: `transfer/machine_tests.rs` (every transition with a made-up
+clock), `speed`, `local`; `tests/client.rs` (every request on the real
+server, cancel, hostile servers); `tests/transfers.rs` (the queue through
+a TCP proxy that cuts, holds or corrupts at an exact byte: resume with
+bytes counted, changed files, mismatches, folders, conflicts, cancel,
+closing, hostile servers). Not covered: a real tunnel, files of several
+GB, a full disk, two drives.
 
 ### `nexus-ports` Minecraft server status (P2-03)
 
