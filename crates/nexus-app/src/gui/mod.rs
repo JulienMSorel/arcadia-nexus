@@ -1,6 +1,7 @@
 //! The window (eframe/egui): title bar, navigation with the status band,
 //! the devices list with its detail panel, Minecraft and Invites (owner
-//! devices only, [`minecraft`], [`invites`]), Settings, and "coming in
+//! devices only, [`minecraft`], [`invites`]), Files (owner devices only,
+//! [`files`]), Settings, and "coming in
 //! phase N" panels for the rest. A guest's device shows only the simple
 //! Minecraft view ([`guest`], P2-06).
 //! It reads `status.json` every two seconds and never writes the agent's
@@ -11,6 +12,7 @@
 //! Closing the window hides it; the tray icon brings it back or closes it
 //! for good (the service keeps the network running either way).
 
+mod files;
 mod guest;
 mod invites;
 pub mod join;
@@ -98,9 +100,12 @@ impl Screen {
     /// key of what it will do.
     pub fn coming(self) -> Option<(u8, &'static str)> {
         match self {
-            Screen::Files => Some((3, "app.coming_soon.files")),
             Screen::Remote => Some((4, "app.coming_soon.screen")),
-            Screen::Devices | Screen::Minecraft | Screen::Invites | Screen::Settings => None,
+            Screen::Devices
+            | Screen::Minecraft
+            | Screen::Files
+            | Screen::Invites
+            | Screen::Settings => None,
         }
     }
 }
@@ -137,6 +142,8 @@ pub struct App {
     /// "Uninstall" in Settings (P2-05).
     uninstall: uninstall::Uninstall,
     invites: invites::Invites,
+    /// The Files screen (P3-03).
+    files: files::Files,
     /// The Minecraft screens' server status (P2-06).
     minecraft: minecraft::Minecraft,
     /// The guest's simple view: Settings open, the leave confirmation.
@@ -215,6 +222,7 @@ impl App {
         let theme = ThemeId::from_config(&options.config.theme).theme();
         let invites = invites::Invites::new(options.data.clone(), ctx.clone());
         let minecraft = minecraft::Minecraft::new(ctx.clone());
+        let files = files::Files::new(&options.data, ctx.clone());
         let mut app = App {
             data: options.data,
             prefs: options.prefs,
@@ -236,6 +244,7 @@ impl App {
             tray_line: String::new(),
             uninstall: uninstall::Uninstall::new(),
             invites,
+            files,
             minecraft,
             guest: guest::Guest::default(),
             shown: true,
@@ -367,6 +376,7 @@ impl eframe::App for App {
             self.tray_line = view::tray_status(&self.texts, self.status.as_ref(), unix_now());
         }
         invites::tick(self);
+        files::tick(self);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         minecraft::tick(self, self.shown && !minimized);
         #[cfg(windows)]

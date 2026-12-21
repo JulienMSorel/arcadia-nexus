@@ -658,6 +658,7 @@ mod tests {
                 peer(2, "Arcadia_Laptop", Some(Role::Owner), Some(20)),
                 peer(9, "Pablo", Some(minecraft_guest()), Some(40)),
             ],
+            files: None,
         }
     }
 

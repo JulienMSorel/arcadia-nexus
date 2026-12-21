@@ -19,6 +19,7 @@ use nexus_net::engine::PeerStatus;
 use nexus_net::KnownPeer;
 use serde::{Deserialize, Serialize};
 
+use crate::files::state::FilesState;
 use crate::store::PeerState;
 
 /// File name in the data folder.
@@ -156,6 +157,9 @@ pub struct StatusFile {
     pub coordinator: CoordinatorState,
     pub server: Option<ServerState>,
     pub peers: Vec<PeerEntry>,
+    /// The file service and the shares it serves, without their local
+    /// folders (see [`FilesState`]); `None` in files written before P3-03.
+    pub files: Option<FilesState>,
 }
 
 impl StatusFile {
@@ -226,6 +230,7 @@ impl Tracker {
                 },
                 server: None,
                 peers,
+                files: None,
             },
             roles: HashMap::new(),
             roles_fetched: None,
@@ -346,6 +351,22 @@ impl Tracker {
         }
         self.roles = peers;
         self.roles_fetched = Some(now);
+    }
+
+    /// This device's role, once the coordinator told it.
+    pub fn own_role(&self) -> Option<&Role> {
+        self.file.this_device.as_ref()?.role.as_ref()
+    }
+
+    /// What the file service last said ([`FilesState::default`] before).
+    pub fn files(&self) -> &FilesState {
+        static NOTHING: std::sync::LazyLock<FilesState> =
+            std::sync::LazyLock::new(FilesState::default);
+        self.file.files.as_ref().unwrap_or(&NOTHING)
+    }
+
+    pub fn set_files(&mut self, files: FilesState) {
+        self.file.files = Some(files);
     }
 
     /// The file to write at `now`.

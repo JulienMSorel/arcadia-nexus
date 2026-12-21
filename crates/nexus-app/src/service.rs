@@ -174,6 +174,12 @@ mod windows_impl {
                 &[("command", &command_line(&exe, common))],
             ),
         ];
+        // Shared folders need an inbound rule: Windows never asks for a
+        // service. Not worth failing the install over.
+        lines.push(match crate::files::firewall::allow(&exe) {
+            Ok(()) => t.t("service.firewall.added"),
+            Err(e) => t.tf("service.firewall.failed", &[("detail", &e)]),
+        });
         if !joined {
             lines.push(t.t("service.not_joined"));
         }
@@ -194,7 +200,11 @@ mod windows_impl {
             wait_for(&service, ServiceState::Stopped);
         }
         service.delete().map_err(|e| os_error(t, &e))?;
-        Ok(vec![t.t("service.uninstalled")])
+        crate::files::firewall::remove();
+        Ok(vec![
+            t.t("service.uninstalled"),
+            t.t("service.firewall.removed"),
+        ])
     }
 
     pub fn start(t: &Texts) -> Result<Vec<String>, String> {

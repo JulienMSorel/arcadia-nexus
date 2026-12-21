@@ -24,6 +24,8 @@ nexus-net = { path = "../nexus-net" }
 # Minecraft server status (Server List Ping, P2-03); no new third-party
 # crates (serde_json is already here).
 nexus-ports = { path = "../nexus-ports" }
+# The file server the agent runs (P3-03); no new third-party crates.
+nexus-files = { path = "../nexus-files" }
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "glow"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -37,12 +39,22 @@ windows-service = "0.8.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Console",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+] }
+# The folder picker (`IFileOpenDialog`: windows-sys has no COM interfaces).
+# MIT OR Apache-2.0, and already in Cargo.lock through egui's accesskit.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
 ] }
 
 [build-dependencies]

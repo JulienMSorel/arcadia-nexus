@@ -99,6 +99,7 @@ pub fn window(app: &mut App, ui: &mut Ui) {
         Screen::Settings => settings(app, ui, main),
         Screen::Invites => super::invites::screen(app, ui, main),
         Screen::Minecraft => super::minecraft::screen(app, ui, main),
+        Screen::Files => super::files::screen(app, ui, main),
         other => coming_soon(app, ui, main, other),
     }
 
@@ -357,8 +358,9 @@ fn nav(app: &mut App, ui: &mut Ui, rect: Rect) {
     // Items: 9 px padding around a 14 px line (about 18 px), 2 px apart.
     let item_h = 36.0;
     for screen in Screen::ALL {
-        // Invites and Minecraft: owner devices only.
-        if matches!(screen, Screen::Invites | Screen::Minecraft) && !super::invites::visible(app) {
+        // Invites, Minecraft and Files: owner devices only.
+        let owners = matches!(screen, Screen::Invites | Screen::Minecraft | Screen::Files);
+        if owners && !super::invites::visible(app) {
             continue;
         }
         let r = Rect::from_min_size(Pos2::new(inner.min.x, y), Vec2::new(inner.width(), item_h));
