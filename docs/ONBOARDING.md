@@ -1561,14 +1561,16 @@ or the laptop joined as a guest) with 25565 on the PC, as in 6.7.
 
 1. `ArcadiaNexusCoord.exe devices`: note the guest's id (say 4) and the
    PC's (1).
-2. `ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565,3389`
+2. Give the guest a second, harmless port. On the PC, in PowerShell,
+   leave a listener open (allow it in the Windows firewall if asked):
+   `$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Any, 25575); $l.Start()`.
+   `ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565,25575`
    prints "<name> (device #4) may now reach only:" with the PC and
-   `25565,3389`. Within about 15 s, from the guest:
-   `Test-NetConnection 100.64.0.1 -Port 3389` succeeds (if Remote
-   Desktop is on) and `ArcadiaNexus.exe status` on the guest still shows
-   only the PC.
+   `25565,25575`. Within about 15 s, from the guest,
+   `Test-NetConnection 100.64.0.1 -Port 25575` succeeds.
 3. `ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565`:
-   within about 15 s 3389 fails again from the guest, 25565 still works.
+   within about 15 s 25575 fails from the guest, 25565 still works
+   (then `$l.Stop()` on the PC).
    `devices access 1 --device 1 --ports 80` is refused ("one of your own
    devices"); `--lang es` gives the Spanish texts.
 4. **Restart without the coordinator**: stop the coordinator
