@@ -241,10 +241,8 @@ impl CancelToken {
     pub fn cancel(&self) {
         let mut state = self.state();
         state.cancelled = true;
-        // Cutting the connection wakes a thread blocked on it; a read
-        // timeout used for polling could lose data on Windows.
         if let Some(stream) = state.stream.take() {
-            let _ = stream.shutdown(Shutdown::Both);
+            wake(&stream);
         }
         self.0 .1.notify_all();
     }
@@ -288,6 +286,25 @@ impl CancelToken {
 
     fn detach(&self) {
         self.state().stream = None;
+    }
+}
+
+/// Ends every read and write on a connection, also those already waiting
+/// in another thread.
+fn wake(stream: &TcpStream) {
+    // From here on, reads and writes fail at once.
+    let _ = stream.shutdown(Shutdown::Both);
+    // On Windows a call that is already waiting does not notice that
+    // (elsewhere it does).
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        // SAFETY: the socket is open (we hold the stream); no OVERLAPPED
+        // means every operation of this process on it.
+        unsafe {
+            CancelIoEx(stream.as_raw_socket() as _, std::ptr::null());
+        }
     }
 }
 
