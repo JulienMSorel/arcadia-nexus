@@ -165,6 +165,9 @@ fn pause_and_resume_keep_what_is_there() {
         .download(download(proxy.addr(), "big.bin", &into))
         .unwrap();
     proxy.wait_held();
+    wait_until("what came to be written", || {
+        m.get(id).unwrap().done > HALF - TALK
+    });
     m.pause(id);
     assert_eq!(m.get(id).unwrap().state, TransferState::Paused);
     proxy.release();

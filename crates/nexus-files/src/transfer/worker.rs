@@ -262,18 +262,12 @@ impl Run {
             }
         }
         let mut hasher = Sha256::new();
-        let mut file = if have > 0 {
+        if have > 0 {
             let mut old = File::open(&partial)?;
             if !self.hash_start(&mut old, have, &mut hasher)? {
                 return Ok(false);
             }
-            OpenOptions::new().append(true).open(&partial)?
-        } else {
-            let file = File::create(&partial)?;
-            self.job.partial = Some(partial.clone());
-            set_hidden(&partial, true);
-            file
-        };
+        }
 
         let mut stream = match self.client.read(&share, &path, have, None) {
             // Shorter than what we have: it changed after the check.
@@ -288,6 +282,15 @@ impl Run {
         if have > 0 && self.job.remote_version != Some(version) {
             return Ok(false);
         }
+        // Only now, so a refusal leaves nothing here.
+        let mut file = if have > 0 {
+            OpenOptions::new().append(true).open(&partial)?
+        } else {
+            let file = File::create(&partial)?;
+            self.job.partial = Some(partial.clone());
+            set_hidden(&partial, true);
+            file
+        };
         self.job.remote_version = Some(version);
         self.report.begin(have, info.size);
         let mut buf = vec![0u8; BLOCK.min(usize::try_from(info.length).unwrap_or(BLOCK))];
