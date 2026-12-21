@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use common::{ping, start_coordinator, Coordinator};
+use common::{ping, recv_within, start_coordinator, Coordinator};
 use nexus_core::device::Role;
 use nexus_core::identity::PrivateKey;
 use nexus_net::agent;
@@ -131,16 +131,14 @@ impl Device {
             self.delivered.clone(),
             self.stop.clone(),
         );
-        socket
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
+        socket.set_nonblocking(true).unwrap();
         thread::spawn(move || {
             let mut buf = vec![0u8; 65_536];
             let mut last_tick = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                let mut out = match socket.recv_from(&mut buf) {
-                    Ok((n, src)) => engine.lock().unwrap().handle_datagram(src, &buf[..n]),
-                    Err(_) => Output::default(),
+                let mut out = match recv_within(&socket, &mut buf, Duration::from_millis(20)) {
+                    Some((n, src)) => engine.lock().unwrap().handle_datagram(src, &buf[..n]),
+                    None => Output::default(),
                 };
                 if last_tick.elapsed() >= Duration::from_millis(100) {
                     last_tick = Instant::now();

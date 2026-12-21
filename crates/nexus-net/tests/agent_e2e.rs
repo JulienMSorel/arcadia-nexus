@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{ping, start_coordinator, Coordinator};
+use common::{ping, recv_within, start_coordinator, Coordinator};
 use nexus_core::device::Role;
 use nexus_core::identity::PrivateKey;
 use nexus_core::proto::ErrorCode;
@@ -77,15 +77,13 @@ fn pump(
     delivered: mpsc::Sender<Vec<u8>>,
     stop: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
-    socket
-        .set_read_timeout(Some(Duration::from_millis(50)))
-        .unwrap();
+    socket.set_nonblocking(true).unwrap();
     thread::spawn(move || {
         let mut buf = vec![0u8; 65_536];
         while !stop.load(Ordering::Relaxed) {
-            let out = match socket.recv_from(&mut buf) {
-                Ok((n, src)) => engine.lock().unwrap().handle_datagram(src, &buf[..n]),
-                Err(_) => engine.lock().unwrap().tick(),
+            let out = match recv_within(&socket, &mut buf, Duration::from_millis(50)) {
+                Some((n, src)) => engine.lock().unwrap().handle_datagram(src, &buf[..n]),
+                None => engine.lock().unwrap().tick(),
             };
             for packet in &out.to_tunnel {
                 let _ = delivered.send(packet.clone());
