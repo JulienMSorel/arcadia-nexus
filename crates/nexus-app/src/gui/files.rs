@@ -236,7 +236,13 @@ fn tabs(app: &mut App, ui: &mut Ui, theme: &Theme, strip: Rect) {
             .on_hover_cursor(CursorIcon::PointingHand);
         let active = app.files.tab == tab;
         if active {
-            painter.rect_filled(r, round(6), c(theme.raised));
+            // Claro's raised and title bar colours are nearly the same.
+            let fill = if theme.dark {
+                theme.raised
+            } else {
+                theme.surface
+            };
+            painter.rect_filled(r, round(6), c(fill));
         }
         let (font, colour) = if active {
             (paint::strong(13.0), c(theme.text))

@@ -413,6 +413,7 @@ impl Theme {
             // The Files screen (P3-03).
             ("tab not active", self.text_muted, self.title_bar),
             ("tab active", self.text, self.raised),
+            ("tab active (Claro)", self.text, self.surface),
             ("field hint", self.text_muted, self.title_bar),
             ("read and write badge", self.accent_text, self.surface),
             ("recommended", self.accent_text, self.selected),
