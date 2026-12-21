@@ -83,23 +83,26 @@ fn sort_targets(targets: &mut [Target]) {
     });
 }
 
-/// The guest's servers from `status.json`: one per port its role gives it
-/// on each owner device it sees (every reachable port is asked; 25565 is
-/// the usual one). A device the guest does not see yet is left out (no
-/// address to show).
+/// The guest's servers from `status.json`: one per port it may reach on
+/// each owner device it sees (every reachable port is asked; 25565 is the
+/// usual one). Each peer's `reach` says the ports; a peer without it (a
+/// file from before P3-06), or with `all` (not a guest's answer), falls
+/// back to the ports this device's own role gives it there. A device the
+/// guest does not see yet is left out (no address to show).
 pub fn guest_targets_from_status(status: &StatusFile) -> Vec<Target> {
     let Some(Role::Guest { access }) = status.this_device.as_ref().and_then(|d| d.role.as_ref())
     else {
         return Vec::new();
     };
     let mut targets = Vec::new();
-    for (device, ports) in access {
-        let Some(peer) = status.peers.iter().find(|p| p.device_id == *device) else {
-            continue;
+    for peer in &status.peers {
+        let ports = match &peer.reach {
+            Some(Reach::Ports { ports }) => Some(ports),
+            Some(Reach::All) | None => access.get(&peer.device_id),
         };
-        for port in ports {
+        for port in ports.into_iter().flatten() {
             targets.push(Target {
-                device: *device,
+                device: peer.device_id,
                 device_name: peer.name.clone(),
                 virtual_ip: peer.virtual_ip,
                 port: *port,
@@ -531,6 +534,7 @@ mod tests {
             name: name.into(),
             virtual_ip: ip(id as u8),
             role,
+            reach: None,
             endpoint: None,
             path: None,
             last_handshake: None,
@@ -664,6 +668,40 @@ mod tests {
         unknown.this_device.as_mut().unwrap().role = None;
         assert!(guest_targets_from_status(&unknown).is_empty());
         assert_eq!(network_name(&[]), None);
+    }
+
+    #[test]
+    fn a_peers_reach_wins_over_this_devices_older_role() {
+        let addresses = |s: &StatusFile| -> Vec<String> {
+            guest_targets_from_status(s)
+                .iter()
+                .map(Target::address)
+                .collect()
+        };
+        let ports = |list: &[u16]| {
+            Some(Reach::Ports {
+                ports: list.iter().copied().collect(),
+            })
+        };
+        // The role still says 25565 on the PC only; the last sync says
+        // 25575 there and 8080 on the laptop.
+        let mut s = guest_status();
+        s.peers[0].reach = ports(&[25575]);
+        s.peers.push(entry(2, "Arcadia_Laptop", Some(Role::Owner)));
+        s.peers[1].reach = ports(&[8080]);
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25575"]);
+
+        // Per peer: one without reach (an old file) falls back to the role,
+        // and so does "all", which no guest is told.
+        s.peers[0].reach = None;
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25565"]);
+        s.peers[0].reach = Some(Reach::All);
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25565"]);
+
+        // Nothing reachable: no card, whatever the role said.
+        s.peers[0].reach = ports(&[]);
+        s.peers[1].reach = ports(&[]);
+        assert!(addresses(&s).is_empty());
     }
 
     #[test]
