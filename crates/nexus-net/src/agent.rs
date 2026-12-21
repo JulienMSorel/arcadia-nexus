@@ -10,7 +10,9 @@
 //! [`endpoint_from_advertised`], [`endpoint_from_whoami`],
 //! [`retry_delay`], [`with_paths`]); [`Agent`] is the thin I/O around
 //! them. Each sync also hands the guest port filter its rules
-//! ([`Policy::from_peers`]); before the first one every peer is closed.
+//! ([`Policy::from_peers`]); before the first one the cached peers get
+//! the rules of the last sync from their stored role and reach
+//! ([`cached_policy`]), and a peer cached without them is closed.
 //! When the coordinator cannot be reached, the tunnels keep running with
 //! the last known peers and the agent retries with a growing delay.
 
@@ -22,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nexus_core::config::Config;
-use nexus_core::device::DeviceId;
+use nexus_core::device::{DeviceId, Role};
 use nexus_core::identity::{PrivateKey, PublicKey};
 use nexus_core::proto;
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,17 @@ pub struct KnownPeer {
     /// relay); `None` before the first one. Not from the coordinator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathKind>,
+    /// The peer's role as the coordinator last said (owner, or guest with
+    /// its ports per owner device), so a restart can filter the cached
+    /// peer before the first sync ([`cached_policy`]). `None` in
+    /// `peers.json` files written before P3-05: that peer stays closed
+    /// until the first sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    /// What this device may reach on the peer, as the coordinator last
+    /// said. `None` like `role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<proto::Reach>,
 }
 
 impl KnownPeer {
@@ -138,7 +151,8 @@ pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[proto::Peer
     let mut desired = Desired::default();
     let mut keys = HashSet::new();
     let mut addresses = HashSet::new();
-    for p in peers.iter().map(|p| &p.device) {
+    for entry in peers {
+        let p = &entry.device;
         let ok = p.public_key != *own_key
             && p.public_key.to_bytes() != [0; 32]
             && p.virtual_ip != own_ip
@@ -158,9 +172,49 @@ pub fn desired_peers(own_key: &PublicKey, own_ip: Ipv4Addr, peers: &[proto::Peer
             virtual_ip: p.virtual_ip,
             endpoint: p.endpoint.and_then(usable_endpoint),
             path: None,
+            role: Some(p.role.clone()),
+            reach: Some(entry.reach.clone()),
         });
     }
     desired
+}
+
+/// The guest port filter rules for the cached peers (`peers.json`), used
+/// from the start until the first sync replaces them: the same rules
+/// [`Policy::from_peers`] makes from a coordinator answer, from each
+/// peer's stored `role` and `reach`. A peer without them (a file written
+/// before P3-05) gets no rule, so it stays closed (only answers to flows
+/// this device opened) until the first sync. This device's own role is
+/// not stored: the coordinator tells only owner devices `all`, so a peer
+/// with `all` counts as seen by an owner and any `ports` as seen by a
+/// guest; a guest told `all` falls back to nothing (fail closed).
+pub fn cached_policy(me: DeviceId, cached: &[KnownPeer]) -> Policy {
+    let peers: Vec<proto::Peer> = cached
+        .iter()
+        .filter_map(|p| {
+            Some(proto::Peer {
+                device: proto::DeviceRecord {
+                    device_id: p.device_id,
+                    name: p.name.clone(),
+                    public_key: p.public_key,
+                    virtual_ip: p.virtual_ip,
+                    role: p.role.clone()?,
+                    endpoint: p.endpoint,
+                    endpoint_updated: None,
+                },
+                reach: p.reach.clone()?,
+            })
+        })
+        .collect();
+    let seen_as_guest = peers
+        .iter()
+        .any(|p| matches!(p.reach, proto::Reach::Ports { .. }));
+    let my_role = if seen_as_guest {
+        Role::default()
+    } else {
+        Role::Owner
+    };
+    Policy::from_peers(me, &my_role, &peers)
 }
 
 /// The evidence that this device's UDP port answers from the internet, to
@@ -395,14 +449,16 @@ impl Agent {
     ) -> Result<Agent, CoordError> {
         let client = CoordClient::new(&settings.coordinator, &settings.fingerprint)?;
         let mut engine = Engine::empty(&identity.private_key, identity.virtual_ip);
-        // Until the first sync says who is a guest, every peer may only
-        // answer flows this device opened (fail closed, CLAUDE.md rule 3).
-        engine.set_policy(Policy::closed());
         let own_key = identity.private_key.public_key();
         let cached: Vec<KnownPeer> = cached
             .into_iter()
             .filter(|p| p.public_key != own_key && p.virtual_ip != identity.virtual_ip)
             .collect();
+        // Until the first sync, each cached peer gets the rules of the last
+        // one (its stored role and reach); a peer cached without them may
+        // only answer flows this device opened (fail closed, CLAUDE.md
+        // rule 3). Set before the peers, so none runs without its rule.
+        engine.set_policy(cached_policy(identity.device_id, &cached));
         let specs: Vec<PeerSpec> = cached.iter().map(KnownPeer::spec).collect();
         // No socket yet: the handshakes start with `Engine::start`.
         let _ = engine.apply_changes(&diff(&[], &specs));
@@ -597,6 +653,7 @@ fn lock(engine: &Mutex<Engine>) -> MutexGuard<'_, Engine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::{PeerRule, Ports};
 
     fn key(n: u8) -> PublicKey {
         PrivateKey::from_bytes([n; 32]).public_key()
@@ -892,6 +949,125 @@ mod tests {
         assert!(!shown.contains(&private_key.to_base64()));
     }
 
+    /// An agent for device `me` (key and IP `n`) whose coordinator is
+    /// unreachable (port 9 on localhost), so nothing can sync.
+    fn offline_agent(n: u8, cached: Vec<KnownPeer>) -> Agent {
+        let settings = AgentSettings {
+            coordinator: "127.0.0.1:9".into(),
+            fingerprint: "ab".repeat(32),
+            wireguard_port: 41641,
+            advertised_endpoint: None,
+            sync_interval: Duration::from_secs(15),
+        };
+        let identity = Identity {
+            device_id: DeviceId(u64::from(n)),
+            virtual_ip: Ipv4Addr::new(100, 64, 0, n),
+            private_key: PrivateKey::from_bytes([n; 32]),
+            secret: Secret::new("x".repeat(43)),
+        };
+        Agent::new(settings, identity, cached).unwrap()
+    }
+
+    /// `peers.json` written and read back, as a restart does.
+    fn through_json(peers: &[KnownPeer]) -> Vec<KnownPeer> {
+        serde_json::from_str(&serde_json::to_string(peers).unwrap()).unwrap()
+    }
+
+    fn ip(n: u8) -> Ipv4Addr {
+        Ipv4Addr::new(100, 64, 0, n)
+    }
+
+    #[test]
+    fn a_restarted_owner_filters_a_cached_guest_before_any_sync() {
+        // The PC (1) last synced with the laptop (2, owner) and a friend
+        // (3) with 25565 on the PC and 8080 on the laptop.
+        let mut friend = api(3, Some("203.0.113.3:41641"));
+        friend.device.role = Role::guest([(DeviceId(1), [25565]), (DeviceId(2), [8080])]);
+        let synced = desired_peers(
+            &key(1),
+            ME,
+            &[api(2, Some("203.0.113.2:41641")), friend.clone()],
+        )
+        .peers;
+        assert_eq!(synced[1].role, Some(friend.device.role.clone()));
+        assert_eq!(synced[1].reach, Some(proto::Reach::All));
+
+        let agent = offline_agent(1, through_json(&synced));
+        let engine = agent.engine();
+        let engine = engine.lock().unwrap();
+        let policy = engine.policy();
+        // Exactly the rules a sync with the same list gives.
+        assert_eq!(
+            policy,
+            &Policy::from_peers(DeviceId(1), &Role::Owner, &[api(2, None), friend])
+        );
+        let guest = policy.rule(ip(3));
+        assert_eq!(guest.inbound, Ports::Only([25565].into()));
+        assert_eq!(guest.outbound, Ports::Any);
+        assert!(policy.rule(ip(2)).is_open());
+        // A device the cache does not know stays closed.
+        assert_eq!(policy.rule(ip(9)), &PeerRule::closed());
+        assert_eq!(engine.status().len(), 2);
+    }
+
+    #[test]
+    fn a_restarted_guest_keeps_its_reach_before_any_sync() {
+        // A friend's device (3) with 25565 on the PC (1).
+        let mut pc = api(1, Some("203.0.113.1:41641"));
+        pc.reach = proto::Reach::Ports {
+            ports: [25565].into(),
+        };
+        let synced = desired_peers(&key(3), ip(3), &[pc]).peers;
+        let agent = offline_agent(3, through_json(&synced));
+        let engine = agent.engine();
+        let rule = engine.lock().unwrap().policy().rule(ip(1)).clone();
+        assert_eq!(rule.outbound, Ports::Only([25565].into()));
+        assert_eq!(rule.inbound, Ports::Any, "the owner may reach the guest");
+
+        // A guest told `all` (not something a coordinator says) gets
+        // nothing out: the cache cannot prove it is an owner.
+        let mut odd = synced[0].clone();
+        odd.reach = Some(proto::Reach::All);
+        let mut other = synced[0].clone();
+        other.device_id = DeviceId(2);
+        other.public_key = key(2);
+        other.virtual_ip = ip(2);
+        let policy = cached_policy(DeviceId(3), &[odd, other]);
+        assert_eq!(policy.rule(ip(1)).outbound, Ports::Only(Default::default()));
+        assert_eq!(policy.rule(ip(2)).outbound, Ports::Only([25565].into()));
+    }
+
+    #[test]
+    fn peers_files_without_role_and_reach_still_load_and_stay_closed() {
+        // A peers.json entry written before P3-05.
+        let old = format!(
+            r#"[{{"device_id": 3, "name": "Friend", "public_key": "{}",
+                "virtual_ip": "100.64.0.3", "endpoint": "203.0.113.3:41641",
+                "path": "direct"}}]"#,
+            key(3).to_base64()
+        );
+        let cached: Vec<KnownPeer> = serde_json::from_str(&old).unwrap();
+        assert_eq!(cached[0].role, None);
+        assert_eq!(cached[0].reach, None);
+        assert_eq!(cached[0].path, Some(PathKind::Direct));
+        let agent = offline_agent(1, cached.clone());
+        assert_eq!(agent.known_peers(), &cached[..]);
+        let engine = agent.engine();
+        let engine = engine.lock().unwrap();
+        assert_eq!(engine.policy().rule(ip(3)), &PeerRule::closed());
+        assert_eq!(engine.status().len(), 1, "the tunnel is still configured");
+        // Written back, the file has no empty fields.
+        let text = serde_json::to_string(&cached).unwrap();
+        assert!(!text.contains("role") && !text.contains("reach"), "{text}");
+        // Only a peer with both is filtered by its stored rule.
+        let mut half = cached[0].clone();
+        half.role = Some(Role::Owner);
+        assert_eq!(
+            cached_policy(DeviceId(1), &[half]).rule(ip(3)),
+            &PeerRule::closed()
+        );
+    }
+
     #[test]
     fn unreachable_coordinator_keeps_cached_peers_and_backs_off() {
         // Port 9 on localhost: nothing listens, so connections fail fast.
@@ -916,8 +1092,14 @@ mod tests {
         .peers;
         let mut agent = Agent::new(settings, identity, cached.clone()).unwrap();
         assert_eq!(agent.known_peers(), &cached[..]);
-        // Cached peers may only answer until a sync says who is a guest.
-        assert_eq!(agent.engine().lock().unwrap().policy(), &Policy::closed());
+        // The cached owner peer keeps the rule of the last sync.
+        assert!(agent
+            .engine()
+            .lock()
+            .unwrap()
+            .policy()
+            .rule(Ipv4Addr::new(100, 64, 0, 2))
+            .is_open());
         assert_eq!(agent.engine().lock().unwrap().status().len(), 1);
 
         let (out, events, wait) = agent.step();

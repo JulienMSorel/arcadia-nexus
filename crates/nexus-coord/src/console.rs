@@ -212,6 +212,31 @@ pub fn guest_invite_lines(
     devices: &[DeviceRecord],
 ) -> Vec<String> {
     let mut lines = vec![t.t("coord.invite.access_title")];
+    lines.extend(access_lines(t, access, devices));
+    lines
+}
+
+/// What `devices access` prints after a change: the guest's name and id,
+/// then each owner device it may reach now with its ports.
+pub fn access_changed_lines(
+    t: &Texts,
+    guest: &DeviceRecord,
+    devices: &[DeviceRecord],
+) -> Vec<String> {
+    let mut lines = vec![t.tf(
+        "coord.devices.access_changed",
+        &[("name", &guest.name), ("id", &guest.device_id.to_string())],
+    )];
+    if let Role::Guest { access } = &guest.role {
+        lines.extend(access_lines(t, access, devices));
+    }
+    lines.push(t.t("coord.devices.access_next_sync"));
+    lines
+}
+
+/// One line per owner device in `access`: name, id, virtual IP, ports.
+fn access_lines(t: &Texts, access: &GuestAccess, devices: &[DeviceRecord]) -> Vec<String> {
+    let mut lines = Vec::new();
     for (id, ports) in access.iter().filter(|(_, p)| !p.is_empty()) {
         let device = find(devices, *id);
         let name = device.map_or("?", |d| d.name.as_str());
@@ -505,6 +530,20 @@ mod tests {
         assert!(lines[1].contains("100.64.0.1"));
         assert!(lines[1].contains("25565,25566"));
         assert!(lines[2].contains("Laptop #2"));
+    }
+
+    #[test]
+    fn access_change_summary() {
+        let net = network();
+        for lang in [Lang::En, Lang::Es] {
+            let t = Texts::new(lang);
+            let lines = access_changed_lines(&t, &net[2], &net);
+            assert_eq!(lines.len(), 4, "{lines:?}");
+            assert!(lines[0].contains(&net[2].name) && lines[0].contains("#3"));
+            assert!(lines[1].contains("PC #1") && lines[1].contains("25565,25566"));
+            assert!(lines[2].contains("Laptop #2"));
+            assert_eq!(lines[3], t.t("coord.devices.access_next_sync"));
+        }
     }
 
     #[test]

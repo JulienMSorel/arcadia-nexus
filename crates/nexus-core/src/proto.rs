@@ -15,6 +15,7 @@
 //! | GET    | `/v1/invites`  | bearer, owner only | -     | [`InvitesResponse`]    |
 //! | DELETE | `/v1/invites/{id}` | bearer, owner only | - | 204, no body          |
 //! | DELETE | `/v1/devices/{id}` | bearer, owner only | - | 204, no body          |
+//! | PUT    | `/v1/devices/{id}/access` | bearer, owner only | [`SetAccessRequest`] | 204, no body |
 //!
 //! Bearer = `Authorization: Bearer <secret>`, the secret from register.
 //! Every error answer is an [`ErrorResponse`]: `{"error": "<code>"}`.
@@ -29,7 +30,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::device::{Device, DeviceId, Role};
+use crate::device::{Device, DeviceId, GuestAccess, Role};
 use crate::identity::{PublicKey, KEY_LEN};
 use crate::permissions;
 
@@ -54,6 +55,8 @@ pub mod path {
     pub const INVITE: &str = "/v1/invites/{id}";
     /// Route pattern of [`device`] (axum syntax).
     pub const DEVICE: &str = "/v1/devices/{id}";
+    /// Route pattern of [`device_access`] (axum syntax).
+    pub const DEVICE_ACCESS: &str = "/v1/devices/{id}/access";
 
     /// `DELETE` revokes invite `id`.
     pub fn invite(id: u64) -> String {
@@ -63,6 +66,11 @@ pub mod path {
     /// `DELETE` removes device `id`.
     pub fn device(id: crate::device::DeviceId) -> String {
         format!("/v1/devices/{id}")
+    }
+
+    /// `PUT` replaces the ports guest device `id` may reach.
+    pub fn device_access(id: crate::device::DeviceId) -> String {
+        format!("/v1/devices/{id}/access")
     }
 }
 
@@ -80,6 +88,63 @@ pub const INVITE_HISTORY_SECS: i64 = 7 * 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateInviteRequest {
     pub role: Role,
+}
+
+/// `PUT /v1/devices/{id}/access` (owner devices only): the ports guest
+/// device `id` may reach from now on, per owner device, replacing what it
+/// had. JSON: `{"access": [{"device": 1, "ports": [25565]}]}` (the shape of
+/// a guest [`Role`]'s `access`). Same rules as a guest invite: at least
+/// one port overall, no port 0, at most 32 per device, only existing owner
+/// devices (else `invalid_access`); an owner device as the target is
+/// `not_a_guest`. Every device picks it up at its next sync: the peers
+/// lists and the guest port filter follow from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetAccessRequest {
+    #[serde(with = "access_wire")]
+    pub access: GuestAccess,
+}
+
+impl SetAccessRequest {
+    pub fn new(access: GuestAccess) -> Self {
+        Self { access }
+    }
+}
+
+/// Wire shape of [`GuestAccess`] in [`SetAccessRequest`]: the list of
+/// `{device, ports}` entries a guest [`Role`] uses; the same device twice
+/// merges its ports.
+mod access_wire {
+    use std::collections::BTreeSet;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use crate::device::{DeviceId, GuestAccess};
+
+    #[derive(Serialize, Deserialize)]
+    struct Entry {
+        device: DeviceId,
+        #[serde(default)]
+        ports: BTreeSet<u16>,
+    }
+
+    pub fn serialize<S: Serializer>(access: &GuestAccess, s: S) -> Result<S::Ok, S::Error> {
+        let entries: Vec<Entry> = access
+            .iter()
+            .map(|(device, ports)| Entry {
+                device: *device,
+                ports: ports.clone(),
+            })
+            .collect();
+        entries.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<GuestAccess, D::Error> {
+        let mut access = GuestAccess::new();
+        for entry in Vec::<Entry>::deserialize(d)? {
+            access.entry(entry.device).or_default().extend(entry.ports);
+        }
+        Ok(access)
+    }
 }
 
 /// Answer to `POST /v1/invites`.
@@ -443,6 +508,9 @@ pub enum ErrorCode {
     LastOwner,
     /// A device cannot remove itself.
     RemoveSelf,
+    /// `PUT /v1/devices/{id}/access` names an owner device: only guest
+    /// devices have per-port access.
+    NotAGuest,
     Internal,
     /// A code this build does not know (sent by a newer coordinator).
     #[serde(other)]
@@ -466,7 +534,10 @@ impl ErrorCode {
             | ErrorCode::InviteRevoked
             | ErrorCode::Forbidden => 403,
             ErrorCode::NotFound => 404,
-            ErrorCode::PublicKeyTaken | ErrorCode::LastOwner | ErrorCode::RemoveSelf => 409,
+            ErrorCode::PublicKeyTaken
+            | ErrorCode::LastOwner
+            | ErrorCode::RemoveSelf
+            | ErrorCode::NotAGuest => 409,
             ErrorCode::UpgradeRequired => 426,
             ErrorCode::AddressSpaceFull | ErrorCode::NoPublicAddress => 503,
             ErrorCode::Internal | ErrorCode::Unknown => 500,
@@ -495,6 +566,7 @@ impl ErrorCode {
             ErrorCode::NoPublicAddress => "no_public_address",
             ErrorCode::LastOwner => "last_owner",
             ErrorCode::RemoveSelf => "remove_self",
+            ErrorCode::NotAGuest => "not_a_guest",
             ErrorCode::Internal => "internal",
             ErrorCode::Unknown => "unknown",
         }
@@ -1669,6 +1741,37 @@ mod tests {
 
         assert_eq!(path::invite(7), "/v1/invites/7");
         assert_eq!(path::device(DeviceId(3)), "/v1/devices/3");
+        assert_eq!(path::device_access(DeviceId(3)), "/v1/devices/3/access");
+    }
+
+    #[test]
+    fn access_change_shape() {
+        let req = SetAccessRequest::new(GuestAccess::from([
+            (PC, [25565, 25575].into()),
+            (DeviceId(2), [8080].into()),
+        ]));
+        let value = to_json(&req);
+        assert_eq!(
+            value,
+            json!({"access": [
+                {"device": 1, "ports": [25565, 25575]},
+                {"device": 2, "ports": [8080]}
+            ]})
+        );
+        assert_eq!(
+            serde_json::from_value::<SetAccessRequest>(value).unwrap(),
+            req
+        );
+        // The same device twice merges; missing ports read as none.
+        let merged: SetAccessRequest = serde_json::from_value(json!({"access": [
+            {"device": 1, "ports": [25565]},
+            {"device": 1, "ports": [25566]},
+            {"device": 2}
+        ]}))
+        .unwrap();
+        assert_eq!(merged.access[&PC], [25565, 25566].into());
+        assert!(merged.access[&DeviceId(2)].is_empty());
+        assert!(serde_json::from_value::<SetAccessRequest>(json!({})).is_err());
     }
 
     #[test]
@@ -1704,6 +1807,7 @@ mod tests {
             ErrorCode::NoPublicAddress,
             ErrorCode::LastOwner,
             ErrorCode::RemoveSelf,
+            ErrorCode::NotAGuest,
             ErrorCode::Internal,
         ];
         for code in all {
@@ -1724,6 +1828,8 @@ mod tests {
         assert_eq!(ErrorCode::InvalidAccess.status(), 400);
         assert_eq!(ErrorCode::LastOwner.status(), 409);
         assert_eq!(ErrorCode::RemoveSelf.status(), 409);
+        assert_eq!(ErrorCode::NotAGuest.status(), 409);
+        assert_eq!(ErrorCode::NotAGuest.as_str(), "not_a_guest");
         assert_eq!(ErrorCode::NoPublicAddress.status(), 503);
         let newer: ErrorResponse =
             serde_json::from_value(json!({"error": "rate_limited"})).unwrap();

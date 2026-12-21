@@ -121,7 +121,7 @@ pub fn tick(app: &mut App, window_shown: bool) {
     let due = m.force
         || !m.was_watching
         || round != m.asked
-        || m.last.map_or(true, |t| t.elapsed() >= REFRESH_EVERY);
+        || m.last.is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
     if watching && due && !m.busy {
         m.pinger.send(round.clone());
         m.asked = round;

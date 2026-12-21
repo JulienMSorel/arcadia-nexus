@@ -6,7 +6,9 @@
 //! The guest reaches the PC on 25565 and nothing else, even when it skips
 //! its own filter; it never reaches the laptop, even with a tunnel it
 //! built itself; the PC may open flows to the guest and gets the answers;
-//! once the PC's access for the guest is gone, 25565 is dropped too.
+//! once the PC's access for the guest is gone, 25565 is dropped too. A PC
+//! restarted from its cached peers, with no coordinator to sync with,
+//! applies the guest's rule from the cache at once (P3-05).
 
 mod common;
 
@@ -21,9 +23,9 @@ use nexus_core::device::Role;
 use nexus_core::identity::PrivateKey;
 use nexus_net::agent;
 use nexus_net::engine::{Engine, Output, PeerSpec};
-use nexus_net::filter::Policy;
+use nexus_net::filter::{Policy, Ports};
 use nexus_net::path::{PathKind, PathTiming};
-use nexus_net::{Agent, AgentSettings, CoordClient, Identity, Secret};
+use nexus_net::{Agent, AgentSettings, CoordClient, Identity, KnownPeer, Secret};
 
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
@@ -211,6 +213,41 @@ impl Device {
     fn set_policy(&self, policy: Policy) {
         self.engine().lock().unwrap().set_policy(policy);
     }
+
+    /// The agent restarts like `run` after a reboot: a new engine that
+    /// starts from `cached` (`peers.json`), with a coordinator nobody
+    /// answers, so no sync can happen. Same key, same UDP socket.
+    fn restart_offline(&mut self, cached: Vec<KnownPeer>) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(pump) = self.pump.take() {
+            pump.join().unwrap();
+        }
+        self.stop = Arc::default();
+        let settings = AgentSettings {
+            coordinator: "127.0.0.1:9".into(),
+            fingerprint: "ab".repeat(32),
+            wireguard_port: self.endpoint().port(),
+            advertised_endpoint: None,
+            sync_interval: Duration::from_secs(15),
+        };
+        self.agent = Agent::new(settings, self.identity.clone(), cached).unwrap();
+        self.delivered.lock().unwrap().clear();
+        self.pump = Some(self.start_pump());
+        let out = self.engine().lock().unwrap().start();
+        self.transmit(out);
+    }
+
+    /// Sends `packet` every second until `done`.
+    fn send_until(&self, what: &str, packet: &[u8], mut done: impl FnMut() -> bool) {
+        let mut last_send: Option<Instant> = None;
+        wait_until(what, || {
+            if last_send.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                self.send(packet);
+                last_send = Some(Instant::now());
+            }
+            done()
+        });
+    }
 }
 
 impl Drop for Device {
@@ -228,6 +265,50 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_restarted_pc_filters_its_cached_guest_before_any_sync() {
+    let coord = start_coordinator();
+    let mut pc = Device::join(&coord, "PC", &Role::Owner);
+    let guest_role = Role::guest([(pc.identity.device_id, [25565])]);
+    let mut guest = Device::join(&coord, "Friend", &guest_role);
+    let (pc_ip, guest_ip) = (pc.ip(), guest.ip());
+    pc.sync();
+    guest.sync();
+    pc.sync();
+
+    // The PC restarts from its peers.json, and the coordinator is gone.
+    let json = serde_json::to_string(pc.agent.known_peers()).unwrap();
+    assert!(
+        json.contains("\"role\"") && json.contains("\"reach\""),
+        "{json}"
+    );
+    let cached: Vec<KnownPeer> = serde_json::from_str(&json).unwrap();
+    pc.restart_offline(cached);
+    let rule = pc.engine().lock().unwrap().policy().rule(guest_ip).clone();
+    assert_eq!(rule.inbound, Ports::Only([25565].into()));
+
+    // The tunnel comes back from the cache alone. A guest that skips its
+    // own filter reaches 25565 and nothing else.
+    wait_until("the restarted PC has a session with the guest", || {
+        pc.has_session_with(guest_ip)
+    });
+    guest.set_policy(Policy::open());
+    let minecraft = tcp(guest_ip, 41000, pc_ip, 25565, SYN);
+    guest.send_until(
+        "the restarted PC gets the Minecraft SYN",
+        &minecraft,
+        || pc.got(&minecraft),
+    );
+    let rdp = tcp(guest_ip, 41001, pc_ip, 3389, SYN);
+    guest.send_until("the restarted PC drops RDP", &rdp, || {
+        pc.filtered_from(guest_ip) > 0
+    });
+    assert!(!pc.got(&rdp));
+    // The PC itself may still reach the guest.
+    let call = tcp(pc_ip, 51000, guest_ip, 8080, SYN);
+    pc.send_until("the guest gets the PC's SYN", &call, || guest.got(&call));
 }
 
 #[test]

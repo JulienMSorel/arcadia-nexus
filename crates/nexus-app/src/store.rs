@@ -461,6 +461,8 @@ mod tests {
             virtual_ip: Ipv4Addr::new(100, 64, 0, n),
             endpoint: Some(format!("203.0.113.{n}:41641").parse().unwrap()),
             path: None,
+            role: None,
+            reach: None,
         }
     }
 

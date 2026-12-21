@@ -315,7 +315,7 @@ impl Tracker {
                 .is_some_and(|d| d.role.is_none());
         let old = self
             .roles_fetched
-            .map_or(true, |t| now.saturating_sub(t) >= ROLES_MAX_AGE_SECS);
+            .is_none_or(|t| now.saturating_sub(t) >= ROLES_MAX_AGE_SECS);
         missing || old
     }
 
@@ -356,6 +356,8 @@ mod tests {
             virtual_ip: Ipv4Addr::new(100, 64, 0, n),
             endpoint: Some(format!("203.0.113.{n}:41641").parse().unwrap()),
             path: None,
+            role: None,
+            reach: None,
         }
     }
 

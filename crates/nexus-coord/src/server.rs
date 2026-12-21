@@ -356,6 +356,25 @@ async fn remove_device(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /v1/devices/{id}/access` (owners): replaces the ports guest `id`
+/// may reach, per owner device. Every device sees it at its next sync
+/// (peers list and guest port filter); the relay follows within its
+/// policy refresh (30 s).
+async fn set_device_access(
+    State(store): State<Arc<Store>>,
+    Caller(me): Caller,
+    id: Result<Path<u64>, PathRejection>,
+    body: Result<Json<proto::SetAccessRequest>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    owner_only(&me)?;
+    let Path(id) = id.map_err(|_| ApiError(ErrorCode::NotFound))?;
+    let Json(req) = body.map_err(|_| ApiError(ErrorCode::BadJson))?;
+    api::check_guest_access(&req.access)?;
+    let id = DeviceId(id);
+    db(&store, move |s| s.set_guest_access(id, &req.access)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn whoami(
     Caller(me): Caller,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -421,6 +440,7 @@ pub fn router(
         .route(proto::path::INVITES, get(list_invites).post(create_invite))
         .route(proto::path::INVITE, delete(revoke_invite))
         .route(proto::path::DEVICE, delete(remove_device))
+        .route(proto::path::DEVICE_ACCESS, put(set_device_access))
         .fallback(not_found)
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(AppState {

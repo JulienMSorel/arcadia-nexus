@@ -4,7 +4,9 @@
 //! device joins with nothing but the decoded code; expired, revoked and
 //! reused invites are refused with their own codes; guests get 403 on
 //! every management call; a removed guest leaves every peers list, its
-//! secret stops working and its relay connection is closed.
+//! secret stops working and its relay connection is closed. An owner
+//! device changes a guest's ports per device (P3-05) and the guest's next
+//! peers answer follows; bad changes are refused and change nothing.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -372,6 +374,11 @@ async fn guests_get_403_on_every_management_call() {
         ("DELETE", invite_path.as_str(), None),
         ("DELETE", "/v1/devices/1", None),
         ("DELETE", "/v1/devices/2", None),
+        (
+            "PUT",
+            "/v1/devices/2/access",
+            Some(json!({"access": [{"device": 1, "ports": [25565, 3389]}]})),
+        ),
     ];
     for (method, path, body) in &calls {
         let (status, answer) = coord
@@ -389,10 +396,210 @@ async fn guests_get_403_on_every_management_call() {
             "{method} {path}"
         );
     }
-    // Nothing changed: the invite still works, both devices are there.
+    // Nothing changed: the invite still works, both devices are there, the
+    // guest kept its one port.
     let (status, _) = coord.register(&token_of(&pending["code"]), "Laptop").await;
     assert_eq!(status, 200);
     assert_eq!(coord.store.devices().unwrap().len(), 3);
+    assert_eq!(
+        coord.store.devices().unwrap()[1].role,
+        Role::guest([(DeviceId(1), [25565])])
+    );
+}
+
+/// The `reach` the guest gets for each peer, by name.
+async fn reach_of(coord: &Coord, guest: &Dev) -> Vec<(String, Value)> {
+    let (status, peers) = coord
+        .call("GET", "/v1/peers", Some(&guest.secret), None)
+        .await;
+    assert_eq!(status, 200, "{peers}");
+    let mut out: Vec<(String, Value)> = peers["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap().to_string(), p["reach"].clone()))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+#[tokio::test]
+async fn an_owner_changes_a_guests_ports_per_device() {
+    let coord = start().await;
+    let pc = coord.join(&Role::Owner, "PC").await;
+    let laptop = coord.join(&Role::Owner, "Laptop").await;
+    let friend = coord.join(&Role::guest([(pc.id, [25565])]), "Friend").await;
+    let ports = |p: &[u16]| json!({"kind": "ports", "ports": p});
+    assert_eq!(
+        reach_of(&coord, &friend).await,
+        [("PC".to_string(), ports(&[25565]))]
+    );
+    let path = format!("/v1/devices/{}/access", friend.id);
+
+    // The laptop (an owner device, not the one that invited) gives the
+    // guest a second port on the PC and one on the laptop.
+    let both = json!({"access": [
+        {"device": pc.id.0, "ports": [25565, 25575]},
+        {"device": laptop.id.0, "ports": [8080]}
+    ]});
+    let (status, answer) = coord
+        .call("PUT", &path, Some(&laptop.secret), Some(both))
+        .await;
+    assert_eq!((status, &answer), (204, &Value::Null));
+    // The guest's next peers answer shows it, and its own role too.
+    assert_eq!(
+        reach_of(&coord, &friend).await,
+        [
+            ("Laptop".to_string(), ports(&[8080])),
+            ("PC".to_string(), ports(&[25565, 25575])),
+        ]
+    );
+    let (_, peers) = coord
+        .call("GET", "/v1/peers", Some(&friend.secret), None)
+        .await;
+    assert_eq!(
+        peers["me"]["role"],
+        json!({"kind": "guest", "access": [
+            {"device": 1, "ports": [25565, 25575]},
+            {"device": 2, "ports": [8080]}
+        ]})
+    );
+    // Owners see the guest's new role (their port filter follows it).
+    let (_, peers) = coord.call("GET", "/v1/peers", Some(&pc.secret), None).await;
+    let entry = peers["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Friend")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        entry["role"]["access"][1],
+        json!({"device": 2, "ports": [8080]})
+    );
+
+    // Down to the laptop only: the PC leaves the guest's list. An empty
+    // entry next to one with ports is fine.
+    let laptop_only = json!({"access": [
+        {"device": pc.id.0, "ports": []},
+        {"device": laptop.id.0, "ports": [8080]}
+    ]});
+    let (status, _) = coord
+        .call("PUT", &path, Some(&pc.secret), Some(laptop_only))
+        .await;
+    assert_eq!(status, 204);
+    assert_eq!(
+        reach_of(&coord, &friend).await,
+        [("Laptop".to_string(), ports(&[8080]))]
+    );
+}
+
+#[tokio::test]
+async fn bad_access_changes_are_refused_and_change_nothing() {
+    let coord = start().await;
+    let pc = coord.join(&Role::Owner, "PC").await;
+    let laptop = coord.join(&Role::Owner, "Laptop").await;
+    let friend = coord.join(&Role::guest([(pc.id, [25565])]), "Friend").await;
+    let other = coord.join(&Role::guest([(pc.id, [80])]), "Other").await;
+    let path = format!("/v1/devices/{}/access", friend.id);
+    let good = json!({"access": [{"device": pc.id.0, "ports": [25566]}]});
+    let many: Vec<u16> = (1..=33).collect();
+
+    let cases: Vec<(String, Value, u16, &str)> = vec![
+        // Unknown device, an owner device as target.
+        (
+            "/v1/devices/99/access".into(),
+            good.clone(),
+            404,
+            "not_found",
+        ),
+        (
+            "/v1/devices/x/access".into(),
+            good.clone(),
+            404,
+            "not_found",
+        ),
+        (
+            format!("/v1/devices/{}/access", laptop.id),
+            good.clone(),
+            409,
+            "not_a_guest",
+        ),
+        (
+            format!("/v1/devices/{}/access", pc.id),
+            good.clone(),
+            409,
+            "not_a_guest",
+        ),
+        // Invalid access: nothing, no port, port 0, too many, an unknown
+        // device, a guest device.
+        (path.clone(), json!({"access": []}), 400, "invalid_access"),
+        (
+            path.clone(),
+            json!({"access": [{"device": pc.id.0, "ports": []}]}),
+            400,
+            "invalid_access",
+        ),
+        (
+            path.clone(),
+            json!({"access": [{"device": pc.id.0, "ports": [0]}]}),
+            400,
+            "invalid_access",
+        ),
+        (
+            path.clone(),
+            json!({"access": [{"device": pc.id.0, "ports": many}]}),
+            400,
+            "invalid_access",
+        ),
+        (
+            path.clone(),
+            json!({"access": [{"device": pc.id.0, "ports": [25566]}, {"device": 99, "ports": [1]}]}),
+            400,
+            "invalid_access",
+        ),
+        (
+            path.clone(),
+            json!({"access": [{"device": other.id.0, "ports": [1]}]}),
+            400,
+            "invalid_access",
+        ),
+        // Not the request's shape.
+        (path.clone(), json!({"ports": [25566]}), 400, "bad_json"),
+        (
+            path.clone(),
+            json!({"access": [{"device": pc.id.0, "ports": [70000]}]}),
+            400,
+            "bad_json",
+        ),
+    ];
+    for (path, body, want_status, want_code) in cases {
+        let (status, answer) = coord
+            .call("PUT", &path, Some(&pc.secret), Some(body.clone()))
+            .await;
+        assert_eq!(
+            (status, error(&answer)),
+            (want_status, want_code),
+            "{path} {body}"
+        );
+    }
+    // Nothing changed for anyone.
+    let roles: Vec<Role> = coord
+        .store
+        .devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.role)
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            Role::Owner,
+            Role::Owner,
+            Role::guest([(pc.id, [25565])]),
+            Role::guest([(pc.id, [80])]),
+        ]
+    );
 }
 
 /// Opens a relay connection for `secret`; the stream after the `101`.

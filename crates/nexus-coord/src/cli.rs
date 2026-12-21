@@ -8,6 +8,7 @@
 //! ArcadiaNexusCoord.exe invites revoke ID [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe devices [list] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe devices remove ID [--data-dir DIR] [--lang en|es]
+//! ArcadiaNexusCoord.exe devices access ID --device ID --ports 25565[,25566] [--device ID --ports ...] [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe address [show] | clear [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe address set HOST:PORT [--data-dir DIR] [--lang en|es]
 //! ArcadiaNexusCoord.exe fingerprint [--data-dir DIR] [--lang en|es]
@@ -20,13 +21,14 @@
 //! A guest invite names each owner device with `--device` and the ports the
 //! guest may reach on it with the `--ports` right after it; repeat the pair
 //! for more owner devices. Whether the ids exist and are owner devices is
-//! checked against the database when the invite is created.
+//! checked against the database when the invite is created. `devices
+//! access` takes the same pairs and replaces a guest's ports with them.
 
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use nexus_core::device::{DeviceId, Role};
+use nexus_core::device::{DeviceId, GuestAccess, Role};
 
 use crate::i18n::Lang;
 use crate::{api, duckdns, settings};
@@ -76,6 +78,12 @@ pub enum Command {
     DeviceRemove {
         common: Common,
         id: DeviceId,
+    },
+    /// Replaces the ports guest device `id` may reach, per owner device.
+    DeviceAccess {
+        common: Common,
+        id: DeviceId,
+        access: GuestAccess,
     },
     /// Shows the address invite codes carry and where it comes from.
     AddressShow {
@@ -179,6 +187,9 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 ("devices", Some("remove")) => {
                     ("devices remove", Some("coord.cli.missing_device_id"))
                 }
+                ("devices", Some("access")) => {
+                    ("devices access", Some("coord.cli.missing_guest_id"))
+                }
                 ("address", Some("set")) => ("address set", Some("coord.cli.missing_address")),
                 ("address", Some("clear")) => ("address clear", None),
                 (_, Some(other)) if cmd != "address" || other != "show" => {
@@ -236,6 +247,7 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
         let allowed: &[&str] = match cmd {
             "serve" => &["--data-dir", "--lang", "--listen", "--port"],
             "invite" => &["--data-dir", "--lang", "--role", "--device", "--ports"],
+            "devices access" => &["--data-dir", "--lang", "--device", "--ports"],
             "status" => &["--data-dir", "--lang", "--check", "--port"],
             "duckdns set" => &["--data-dir", "--lang", "--domain", "--token"],
             _ => &["--data-dir", "--lang"],
@@ -357,6 +369,16 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
                 id: DeviceId(id),
             })
         }
+        "devices access" => {
+            let value = positional.unwrap_or_default();
+            let id = value.parse().map_err(|_| err("coord.cli.bad_id", &value))?;
+            let access = guest_access(access, "coord.cli.access_needs_device")?;
+            Ok(Command::DeviceAccess {
+                common,
+                id: DeviceId(id),
+                access,
+            })
+        }
         "address show" => Ok(Command::AddressShow { common }),
         "address clear" => Ok(Command::AddressClear { common }),
         "address set" => {
@@ -384,21 +406,29 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
 /// The guest role from the `--device` / `--ports` pairs. The same device
 /// twice merges its ports.
 fn guest_role(access: Vec<(DeviceId, Option<BTreeSet<u16>>)>) -> Result<Role, CliError> {
-    if access.is_empty() {
-        return Err(err("coord.cli.guest_needs_device", ""));
+    let access = guest_access(access, "coord.cli.guest_needs_device")?;
+    Ok(Role::Guest { access })
+}
+
+/// The ports per owner device from the `--device` / `--ports` pairs;
+/// `none_key` is the mistake when there is no pair at all. The same
+/// device twice merges its ports.
+fn guest_access(
+    pairs: Vec<(DeviceId, Option<BTreeSet<u16>>)>,
+    none_key: &'static str,
+) -> Result<GuestAccess, CliError> {
+    if pairs.is_empty() {
+        return Err(err(none_key, ""));
     }
-    let mut pairs = Vec::with_capacity(access.len());
-    for (device, ports) in access {
+    let mut access = GuestAccess::new();
+    for (device, ports) in pairs {
         let ports = ports.ok_or_else(|| err("coord.cli.device_needs_ports", device.to_string()))?;
-        pairs.push((device, ports));
+        access.entry(device).or_default().extend(ports);
     }
-    let role = Role::guest(pairs);
-    if let Role::Guest { access } = &role {
-        if let Some(ports) = access.values().find(|p| p.len() > api::MAX_GUEST_PORTS) {
-            return Err(err("coord.cli.bad_ports", api::ports_to_text(ports)));
-        }
+    if let Some(ports) = access.values().find(|p| p.len() > api::MAX_GUEST_PORTS) {
+        return Err(err("coord.cli.bad_ports", api::ports_to_text(ports)));
     }
-    Ok(role)
+    Ok(access)
 }
 
 /// The `--lang` value anywhere in `args`, so even a parse error can be
@@ -753,6 +783,67 @@ mod tests {
             parse(&args("address update")).unwrap_err().value,
             "address update"
         );
+    }
+
+    #[test]
+    fn device_access_takes_ports_per_owner_device() {
+        assert_eq!(
+            parse(&args(
+                "devices access 4 --device 1 --ports 25565,25575 --device 3 --ports 8080 --lang es"
+            ))
+            .unwrap(),
+            Command::DeviceAccess {
+                common: Common {
+                    data_dir: None,
+                    lang: Some(Lang::Es)
+                },
+                id: DeviceId(4),
+                access: GuestAccess::from([
+                    (DeviceId(1), [25565, 25575].into()),
+                    (DeviceId(3), [8080].into()),
+                ]),
+            }
+        );
+        // The same device twice merges.
+        let Command::DeviceAccess { access, .. } = parse(&args(
+            "devices access 4 --device=1 --ports=25565 --device 1 --ports 25566",
+        ))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            access,
+            GuestAccess::from([(DeviceId(1), [25565, 25566].into())])
+        );
+
+        let key = |s: &str| parse(&args(s)).unwrap_err().key;
+        assert_eq!(key("devices access"), "coord.cli.missing_guest_id");
+        assert_eq!(
+            key("devices access --device 1 --ports 80"),
+            "coord.cli.missing_guest_id"
+        );
+        assert_eq!(
+            key("devices access x --device 1 --ports 80"),
+            "coord.cli.bad_id"
+        );
+        assert_eq!(key("devices access 4"), "coord.cli.access_needs_device");
+        assert_eq!(
+            key("devices access 4 --device 1"),
+            "coord.cli.device_needs_ports"
+        );
+        assert_eq!(
+            key("devices access 4 --ports 80"),
+            "coord.cli.ports_need_device"
+        );
+        assert_eq!(
+            key("devices access 4 --device 1 --ports 0"),
+            "coord.cli.bad_ports"
+        );
+        assert_eq!(
+            key("devices access 4 --device 1 --ports 80 --role guest"),
+            "coord.cli.unknown_flag"
+        );
+        assert_eq!(key("devices remove 4 --device 1"), "coord.cli.unknown_flag");
     }
 
     #[test]
