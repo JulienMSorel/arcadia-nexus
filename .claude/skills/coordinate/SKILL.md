@@ -69,8 +69,8 @@ For each finished worker:
    a summary, how it was tested and what Greg should try.
 4. Merge it yourself when the merge conditions in CLAUDE.md ("Git") hold:
    one PR at a time; before each, merge the latest `origin/main` into the
-   branch, fix conflicts (`Cargo.lock`: re-resolve with
-   `CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo update -w`),
+   branch, fix conflicts (`Cargo.lock`: take `main`'s and run
+   `cargo update -w`),
    rebuild with `build-windows.ps1 -NoDeploy`, push, then
    `gh pr merge <n> --merge`. Red build or Greg said "espera": do not merge.
    Never force-push or delete branches.

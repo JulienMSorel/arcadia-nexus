@@ -1,4 +1,4 @@
-# Handoff: where the project stands (2026-12-07)
+# Handoff: where the project stands (2026-12-20)
 
 Read this before starting any work, and update it when you finish one.
 
@@ -22,10 +22,11 @@ Read this before starting any work, and update it when you finish one.
     static config, with `tunnel` and `keygen` examples. **Untested:** the real
     LAN ping between PC and laptop (needs admin and `wintun.dll`; steps in
     ONBOARDING 6.1).
-- The workspace says `rust-version = 1.80`, but the coordinator's
-  dependencies (rusqlite 0.43, rcgen 0.14, sha2 0.11, time) need Rust 1.89.
-  The toolchain is `stable`, so builds work. Raising `rust-version` to
-  1.89 is an open follow-up.
+- The workspace says `rust-version = 1.89` since P3-05 (rusqlite 0.43,
+  rcgen 0.14, sha2 0.11 and time need it). The app's real minimum is
+  higher: egui/eframe 0.38 declare 1.95, tray-icon/muda 1.92. The
+  toolchain is `stable`, so builds work; raising it again is a minor open
+  follow-up.
 - **P1-08 merged** (PR #6, 2026-12-04):
   - The coordinator uses `nexus-core` types, including the new
     `nexus_core::proto` for the `/v1` wire types.
@@ -160,18 +161,25 @@ Read this before starting any work, and update it when you finish one.
   on another network plays on `100.64.0.1:25565` while
   `Test-NetConnection 100.64.0.1 -Port 3389` fails from the friend's PC.
   Phase 1's manual tests 6.1–6.5 are still open too.
-- Follow-ups found in phase 2, planned in phase 3 as P3-05 and P3-06:
-  - store role/reach in `peers.json`, so cached peers get filter rules
-    before the first sync (P2-01);
-  - per-peer `reach` in `status.json` and a per-port access removal in the
-    API, so "Remove access" can take one port instead of the device
-    (P2-06);
-  - bump the app version per release (P2-05 update offer);
-  - raise `rust-version` to 1.89 (open since phase 1).
-  Not planned yet: an owner person name for the guest header (P2-06).
-- **Phase 3 is planned** (TASKS.md, 2026-12-09): shared folders and the
-  explorer, file service on TCP 41642 on the virtual IP, owner devices
-  only. Mockups (P3-00) come first.
+- **Phase 3 is under way** (TASKS.md, planned 2026-12-09): shared folders
+  and the explorer, file service on TCP 41642 on the virtual IP, owner
+  devices only. Greg approved the mockups (P3-00) on 2026-12-09.
+- **P3-05 merged** (PR #29, 2026-12-20): the phase 2 follow-ups.
+  - `PUT /v1/devices/{id}/access` (owners only) replaces a guest's ports
+    per owner device; CLI `devices access ID --device D --ports ...`;
+    client `CoordClient::set_guest_access`. Devices apply it at their next
+    sync (about 15 s), the relay within 30 s. A guest cannot be left with
+    no ports: remove the device instead.
+  - `peers.json` keeps each peer's role and reach, so a restarted device
+    filters cached guests before its first sync. The first restart after
+    updating still starts closed (the old file has no roles). A device that
+    was off when a guest's ports changed uses the old rules until it syncs.
+  - Workspace version 0.2.0; bump it for every build handed to friends
+    (ONBOARDING, "Release versions").
+  - **Untested:** ONBOARDING 6.9 (real adapter, service, two machines).
+- P3-06 (in progress) uses that API in the window and puts each peer's
+  reach in `status.json`. Not planned yet: an owner person name for the
+  guest header (P2-06).
 
 ## 2. Decisions (grill, 2026-12-04)
 
