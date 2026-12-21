@@ -1,4 +1,26 @@
-//! Placeholder for `nexus-files`; see docs/ONBOARDING.md and docs/TASKS.md.
+//! Shared folders over the private network (phase 3).
+//!
+//! - [`server`]: the file service on TCP 41642 on this device's virtual
+//!   IP, owner devices only (see `nexus_core::files` for the protocol).
+//! - [`fsops`]: file operations confined to one share (links and
+//!   junctions refused, trash outside the shared folder).
+//! - [`shares_file`]: reading and writing `shares.toml`.
+//! - [`limits`]: connection, transfer and request-rate limits.
+//! - [`wire`]: frames over a byte stream (server and clients).
+//!
+//! The client and transfer manager come in P3-02.
+
+pub mod fsops;
+pub mod limits;
+pub mod server;
+pub mod shares_file;
+pub mod wire;
+
+pub use limits::Limits;
+pub use server::{
+    start, AllowedCallers, FileServer, Notify, RefuseReason, ServerEvent, ServerOptions,
+    SharedShares,
+};
 
 /// Crate version, for the build summary and the About page.
 pub fn version() -> &'static str {

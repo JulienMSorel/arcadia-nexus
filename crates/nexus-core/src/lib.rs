@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod device;
+pub mod files;
 pub mod identity;
 pub mod invite;
 pub mod permissions;

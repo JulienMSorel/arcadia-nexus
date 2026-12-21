@@ -7,5 +7,21 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+# Licences: serde, serde_json, sha2, windows-sys, tempfile and socket2 are
+# MIT OR Apache-2.0, all already in the workspace's Cargo.lock. The server
+# is blocking std::net with a thread per connection (like the agent), so
+# no async runtime or HTTP crate.
 [dependencies]
 nexus-core.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+# Integration tests: a client bound to 127.0.0.x plays the owner, guest
+# and unknown callers.
+socket2 = "0.6"
+tempfile = "3"
