@@ -164,7 +164,8 @@ struct ProxyState {
     released: bool,
     /// Refuse new connections (the tunnel is down).
     down_now: bool,
-    streams: Vec<TcpStream>,
+    /// Shared, not cloned: `shutdown` on a clone can fail on Windows.
+    streams: Vec<Arc<TcpStream>>,
 }
 
 /// A TCP proxy in front of the server that connects to it as 127.0.0.2.
@@ -195,18 +196,19 @@ impl Proxy {
                     continue;
                 };
                 upstream.set_read_timeout(None).unwrap();
+                let (client, upstream) = (Arc::new(client), Arc::new(upstream));
                 {
                     let mut s = shared.0.lock().unwrap();
-                    s.streams.push(client.try_clone().unwrap());
-                    s.streams.push(upstream.try_clone().unwrap());
+                    s.streams.push(client.clone());
+                    s.streams.push(upstream.clone());
                 }
                 for (from, to, dir) in [
                     (&client, &upstream, Dir::Up),
                     (&upstream, &client, Dir::Down),
                 ] {
-                    let (from, to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let (from, to) = (from.clone(), to.clone());
                     let shared = shared.clone();
-                    thread::spawn(move || pump(from, to, dir, &shared));
+                    thread::spawn(move || pump(&from, &to, dir, &shared));
                 }
             }
         });
@@ -263,7 +265,7 @@ impl Proxy {
     }
 }
 
-fn pump(mut from: TcpStream, mut to: TcpStream, dir: Dir, shared: &(Mutex<ProxyState>, Condvar)) {
+fn pump(mut from: &TcpStream, mut to: &TcpStream, dir: Dir, shared: &(Mutex<ProxyState>, Condvar)) {
     let mut buf = vec![0u8; 16 * 1024];
     let cut = |a: &TcpStream, b: &TcpStream| {
         let _ = a.shutdown(Shutdown::Both);
@@ -272,7 +274,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream, dir: Dir, shared: &(Mutex<ProxyS
     loop {
         let n = match from.read(&mut buf) {
             Ok(0) | Err(_) => {
-                cut(&from, &to);
+                cut(from, to);
                 return;
             }
             Ok(n) => n,
@@ -301,13 +303,13 @@ fn pump(mut from: TcpStream, mut to: TcpStream, dir: Dir, shared: &(Mutex<ProxyS
             drop(s);
             let (head, rest) = chunk.split_at_mut(len);
             if to.write_all(head).is_err() {
-                cut(&from, &to);
+                cut(from, to);
                 return;
             }
             chunk = rest;
             match act {
                 Some(Act::Cut) => {
-                    cut(&from, &to);
+                    cut(from, to);
                     return;
                 }
                 Some(Act::Corrupt) => match chunk.first_mut() {

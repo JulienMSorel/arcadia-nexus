@@ -217,8 +217,10 @@ pub type ClientResult<T> = Result<T, ClientError>;
 #[derive(Debug, Default)]
 struct CancelState {
     cancelled: bool,
-    /// The connection to cut when cancelled.
-    stream: Option<TcpStream>,
+    /// The connection to cut when cancelled. Shared, not `try_clone`d: on
+    /// Windows `shutdown` on a clone of a fresh connection now and then
+    /// fails with "not connected".
+    stream: Option<Arc<TcpStream>>,
 }
 
 /// Ends blocking calls from another thread. Clones share the state; once
@@ -274,13 +276,12 @@ impl CancelToken {
         }
     }
 
-    fn attach(&self, stream: &TcpStream) -> ClientResult<()> {
-        let clone = stream.try_clone().map_err(|_| NetworkError::Closed)?;
+    fn attach(&self, stream: &Arc<TcpStream>) -> ClientResult<()> {
         let mut state = self.state();
         if state.cancelled {
             return Err(ClientError::Cancelled);
         }
-        state.stream = Some(clone);
+        state.stream = Some(stream.clone());
         Ok(())
     }
 
@@ -404,7 +405,7 @@ pub struct FileClient {
     server: SocketAddrV4,
     options: ClientOptions,
     cancel: CancelToken,
-    stream: Option<TcpStream>,
+    stream: Option<Arc<TcpStream>>,
 }
 
 impl Drop for FileClient {
@@ -840,8 +841,8 @@ impl FileClient {
         loop {
             self.cancel.check()?;
             self.ensure_connected()?;
-            let stream = self.stream.as_mut().ok_or(NetworkError::Closed)?;
-            if let Err(e) = write_frame(stream, request, MAX_REQUEST_FRAME) {
+            let mut stream = self.stream.as_deref().ok_or(NetworkError::Closed)?;
+            if let Err(e) = write_frame(&mut stream, request, MAX_REQUEST_FRAME) {
                 return Err(self.io_error(&e));
             }
             match self.answer(wait)? {
@@ -858,7 +859,7 @@ impl FileClient {
     /// Reads one answer whose first byte may take `wait`.
     fn answer(&mut self, wait: Duration) -> ClientResult<Response> {
         let body = self.options.io_timeout;
-        let stream = self.stream.as_ref().ok_or(NetworkError::Closed)?;
+        let stream = self.stream.as_deref().ok_or(NetworkError::Closed)?;
         let mut timed = TimedReader {
             stream,
             deadline: Instant::now() + wait,
@@ -907,7 +908,7 @@ impl FileClient {
                 last_look = Instant::now();
                 self.early_answer()?;
             }
-            let stream = self.stream.as_mut().ok_or(NetworkError::Closed)?;
+            let mut stream = self.stream.as_deref().ok_or(NetworkError::Closed)?;
             if let Err(e) = stream.write_all(&buf[..n]) {
                 self.early_answer()?;
                 return Err(self.io_error(&e));
@@ -918,13 +919,19 @@ impl FileClient {
         Ok(())
     }
 
-    /// An error if an answer is already here in the middle of an upload.
+    /// An error if the server already answered, or closed, in the middle
+    /// of an upload.
     fn early_answer(&mut self) -> ClientResult<()> {
         let Some(stream) = &self.stream else {
             return Ok(());
         };
-        if !matches!(peek_now(stream), Ok(1..)) {
-            return Ok(());
+        match peek_now(stream) {
+            Ok(1..) => {}
+            // Without this, a server that only closed its side would leave
+            // us sending until the buffers are full and the time is up.
+            Ok(0) => return Err(self.cut(NetworkError::Closed)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(e) => return Err(self.io_error(&e)),
         }
         let answer = self.answer(self.options.io_timeout);
         self.disconnect();
@@ -944,7 +951,7 @@ impl FileClient {
                 _ => self.disconnect(),
             }
         }
-        let stream = self.connect()?;
+        let stream = Arc::new(self.connect()?);
         self.cancel.attach(&stream)?;
         self.stream = Some(stream);
         self.greet()
@@ -977,7 +984,7 @@ impl FileClient {
     }
 
     fn greet(&mut self) -> ClientResult<()> {
-        let stream = self.stream.as_mut().ok_or(NetworkError::Closed)?;
+        let mut stream = self.stream.as_deref().ok_or(NetworkError::Closed)?;
         let mut magic = [0u8; 4];
         let result = stream
             .write_all(&MAGIC)
@@ -1039,7 +1046,7 @@ impl DataStream<'_> {
         }
         loop {
             self.client.cancel.check()?;
-            let stream = self.client.stream.as_mut().ok_or(NetworkError::Closed)?;
+            let mut stream = self.client.stream.as_deref().ok_or(NetworkError::Closed)?;
             match stream.read(&mut buf[..want]) {
                 Ok(0) => return Err(self.client.cut(NetworkError::Closed)),
                 Ok(n) => {
