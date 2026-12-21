@@ -4,8 +4,8 @@
 //! [`crate::minecraft_view`]; the pings run on the [`crate::mc_worker`]
 //! thread (every 10 s while a Minecraft screen is visible, at once when it
 //! opens, and on "Comprobar ahora"), so a frame never waits for the
-//! network. Who has access and "Quitar acceso" reuse the Invites screen's
-//! coordinator worker (P2-04).
+//! network. Who has access and "Quitar acceso" (this port on the host only,
+//! P3-06) reuse the Invites screen's coordinator worker (P2-04).
 
 use std::collections::BTreeMap;
 use std::net::SocketAddrV4;
@@ -15,13 +15,13 @@ use eframe::egui::{
     self, text::LayoutJob, CursorIcon, FontId, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind,
     TextFormat, Ui, Vec2,
 };
-use nexus_core::device::DeviceId;
 
 use super::invites::{self, Small};
 use super::paint::{self, c};
 use super::screens::{child, heading, notice};
 use super::{App, Screen};
 use crate::icons::Icon;
+use crate::invites_view::PortConfirm;
 use crate::mc_worker::Pinger;
 use crate::minecraft_view::{self as model, AccessRow, OwnerState, Probe, Target};
 use crate::theme::{layout, size, Theme};
@@ -44,7 +44,8 @@ pub struct Minecraft {
     last: Option<Instant>,
     was_watching: bool,
     force: bool,
-    confirm_remove: Option<DeviceId>,
+    /// "Quitar acceso" was clicked on this guest's row.
+    confirm_remove: Option<PortConfirm>,
     /// The device that answered last: its address stays on screen while
     /// the server is offline.
     last_host: Option<Target>,
@@ -589,20 +590,26 @@ fn side_cards(app: &mut App, ui: &mut Ui, host: &Target, reply: Option<&nexus_po
 }
 
 /// "Quién tiene acceso": guests with the port on the host, each with
-/// "Quitar acceso" (behind a confirmation), then "Tus equipos".
+/// "Quitar acceso" (behind a confirmation; only this port goes, or, when it
+/// is the guest's last one, the device), then "Tus equipos".
 fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
     let theme = app.theme;
-    let guests = match invites::snapshot(app) {
-        Some(snap) => model::guests_from_snapshot(snap),
-        None => app
-            .status
-            .as_ref()
-            .map(model::guests_from_status)
-            .unwrap_or_default(),
+    let (guests, names) = match (invites::snapshot(app), &app.status) {
+        (Some(snap), _) => (model::guests_from_snapshot(snap), snap.names()),
+        (None, Some(status)) => (
+            model::guests_from_status(status),
+            model::names_from_status(status),
+        ),
+        (None, None) => Default::default(),
     };
-    let rows = model::access_rows(&app.texts, &guests, host, sample);
-    if let Some(id) = app.minecraft.confirm_remove {
-        if !rows.iter().any(|r| r.id == id) {
+    let rows = model::access_rows(&app.texts, &guests, &names, host, sample);
+    let asks = |row: &AccessRow| PortConfirm {
+        at: row.removal.at,
+        last: row.removal.last,
+    };
+    // The question closes when the guest, the host or its meaning changes.
+    if let Some(open) = app.minecraft.confirm_remove {
+        if !rows.iter().any(|r| asks(r) == open) {
             app.minecraft.confirm_remove = None;
         }
     }
@@ -625,15 +632,14 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
         (
             paint::wrapped(
                 &painter,
-                &app.texts
-                    .tf("minecraft.access.confirm", &[("name", &row.name)]),
+                &row.removal.title,
                 paint::strong(size::BODY),
                 c(theme.text),
                 inner,
             ),
             paint::wrapped(
                 &painter,
-                &app.t("minecraft.access.confirm_body"),
+                &row.removal.body,
                 paint::body(size::SMALL),
                 c(theme.text_muted),
                 inner,
@@ -644,7 +650,7 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
     let heights: Vec<f32> = rows
         .iter()
         .map(|row| {
-            if app.minecraft.confirm_remove == Some(row.id) {
+            if app.minecraft.confirm_remove == Some(asks(row)) {
                 let (a, b) = confirm_texts(row);
                 10.0 + a.size().y + 4.0 + b.size().y + 10.0 + SMALL_BUTTON_H + 12.0
             } else {
@@ -674,12 +680,13 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
     painter.galley(Pos2::new(x0, y), title, c(theme.text_muted));
     y += th + 6.0;
 
-    let mut remove: Option<DeviceId> = None;
-    let mut ask: Option<Option<DeviceId>> = None;
+    let mut remove: Option<&AccessRow> = None;
+    let mut ask: Option<Option<PortConfirm>> = None;
     for (row, rh) in rows.iter().zip(&heights) {
         paint::hline(&painter, x0, x1, y, c(theme.border));
-        let removing = invites::removing(app, row.id);
-        if app.minecraft.confirm_remove == Some(row.id) {
+        let removing =
+            invites::removing(app, row.id) || invites::removing_port(app, row.removal.at);
+        if app.minecraft.confirm_remove == Some(asks(row)) {
             let (a, b) = confirm_texts(row);
             let mut cy = y + 10.0;
             let ah = a.size().y;
@@ -690,6 +697,8 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
             cy += bh + 10.0;
             let yes = app.t(if removing {
                 "minecraft.access.removing"
+            } else if row.removal.last {
+                "invites.remove.device"
             } else {
                 "minecraft.access.remove"
             });
@@ -708,7 +717,7 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
                 Small::Danger,
                 !removing,
             ) {
-                remove = Some(row.id);
+                remove = Some(row);
             }
             if invites::small_button(
                 ui,
@@ -762,7 +771,7 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
                 Small::Danger,
                 !removing,
             ) {
-                ask = Some(Some(row.id));
+                ask = Some(Some(asks(row)));
             }
         }
         y += rh;
@@ -795,7 +804,11 @@ fn access_card(app: &mut App, ui: &mut Ui, host: &Target, sample: &[String]) {
     if let Some(choice) = ask {
         app.minecraft.confirm_remove = choice;
     }
-    if let Some(id) = remove {
-        invites::remove(app, id);
+    if let Some(row) = remove {
+        if row.removal.last {
+            invites::remove(app, row.id);
+        } else {
+            invites::remove_port(app, row.removal.at);
+        }
     }
 }

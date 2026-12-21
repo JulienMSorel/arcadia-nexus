@@ -22,7 +22,10 @@ use super::screens::{child, heading, muted, notice};
 use super::{App, Screen};
 use crate::icons::Icon;
 use crate::invite_worker::{Created, Job, JobKind, Outcome, Worker};
-use crate::invites_view::{self as model, Audience, Form, GuestRow, PendingRow, Problem, Snapshot};
+use crate::invites_view::{
+    self as model, Audience, Form, GuestDraft, GuestPort, GuestRow, PendingRow, PortConfirm,
+    Problem, Snapshot, Without,
+};
 use crate::store::{unix_now, DataDir};
 use crate::theme::{layout, size, Theme};
 use crate::view::Dot;
@@ -37,6 +40,8 @@ const LINE_H: f32 = 32.0;
 const GAP: f32 = 8.0;
 /// Width of the "+ Otro puerto" field.
 const DRAFT_W: f32 = 84.0;
+/// A list row with a title, a subtitle and a small button.
+const ROW_H: f32 = 12.0 * 2.0 + SMALL_BUTTON_H;
 
 /// A failure to show: what went wrong and the coordinator's address.
 type Failure = (Problem, String);
@@ -55,7 +60,13 @@ pub struct Invites {
     /// The invite just made, with its code: shown once, here only.
     created: Option<Created>,
     form: Form,
+    /// "Quitar" was clicked on this guest.
     confirm_remove: Option<DeviceId>,
+    /// One of a guest's port chips was clicked.
+    confirm_port: Option<PortConfirm>,
+    /// "+ Otro puerto" is open on a guest's row.
+    guest_draft: Option<GuestDraft>,
+    focus_guest_draft: bool,
     focus_draft: bool,
     last_refresh: Option<Instant>,
     was_open: bool,
@@ -75,6 +86,9 @@ impl Invites {
             created: None,
             form: Form::default(),
             confirm_remove: None,
+            confirm_port: None,
+            guest_draft: None,
+            focus_guest_draft: false,
             focus_draft: false,
             last_refresh: None,
             was_open: false,
@@ -124,6 +138,13 @@ impl Invites {
                         self.confirm_remove = None;
                     }
                 }
+                self.confirm_port = self
+                    .confirm_port
+                    .filter(|p| snap.guest_access(p.at.guest).is_some_and(|a| p.holds(a)));
+                self.guest_draft = self.guest_draft.take().filter(|d| {
+                    snap.guest_access(d.guest).is_some()
+                        && snap.owners().iter().any(|(id, _)| *id == d.device)
+                });
                 self.snapshot = Some(snap);
             }
             Outcome::Created(created) => {
@@ -142,6 +163,12 @@ impl Invites {
                     self.confirm_remove = None;
                 }
             }
+            Outcome::PortsChanged(at) => {
+                self.action_error = None;
+                if self.confirm_port.is_some_and(|p| p.at == at) {
+                    self.confirm_port = None;
+                }
+            }
             Outcome::Failed {
                 kind,
                 problem,
@@ -151,7 +178,9 @@ impl Invites {
                 match kind {
                     JobKind::Refresh => self.list_error = failure,
                     JobKind::Create => self.create_error = failure,
-                    JobKind::Revoke | JobKind::Remove => self.action_error = failure,
+                    JobKind::Revoke | JobKind::Remove | JobKind::Ports => {
+                        self.action_error = failure;
+                    }
                 }
             }
             Outcome::Done(_) => {
@@ -210,7 +239,18 @@ pub(super) fn remove(app: &mut App, id: DeviceId) {
     app.invites.send(Job::Remove(id));
 }
 
-/// Why the last revoke or remove failed, as a notice.
+/// Is this port being taken away from its guest right now?
+pub(super) fn removing_port(app: &App, at: GuestPort) -> bool {
+    app.invites.busy(&Job::RemovePort(at))
+}
+
+/// Takes one port away from a guest; its other ports stay.
+pub(super) fn remove_port(app: &mut App, at: GuestPort) {
+    app.invites.action_error = None;
+    app.invites.send(Job::RemovePort(at));
+}
+
+/// Why the last revoke, remove or port change failed, as a notice.
 pub(super) fn action_failure(app: &App, ui: &mut Ui) {
     if let Some(failure) = app.invites.action_error.clone() {
         failure_notice(app, ui, &failure);
@@ -372,15 +412,15 @@ fn lists_column(app: &mut App, ui: &mut Ui, list: Rect) {
 
             ui.add_space(6.0);
             group_heading(app, ui, &app.t("invites.guests"));
-            let guests = model::guest_rows(&app.texts, &snap);
+            let guests = model::guest_rows(&app.texts, &snap, app.invites.guest_draft.as_ref());
             if guests.is_empty() {
                 muted(app, ui, &app.t("invites.guests.empty"));
             }
             for row in &guests {
                 if app.invites.confirm_remove == Some(row.id) {
                     confirm_row(app, ui, row);
-                } else {
-                    guest_row(app, ui, row);
+                } else if !confirm_port_row(app, ui, &snap, row) {
+                    guest_row(app, ui, &snap, row);
                 }
             }
             let note = paint::wrapped(
@@ -492,33 +532,16 @@ pub(super) fn small_button(
     enabled && r.clicked()
 }
 
-/// A list row's frame with a title and subtitle on the left; `right` is
-/// the width kept free at the right. Returns the row rect.
-fn row_frame(
-    app: &App,
-    ui: &mut Ui,
+/// A row's title and subtitle, centred on `rect` at the left; `right` is
+/// the width kept free at the right.
+fn row_texts(
+    painter: &egui::Painter,
+    theme: &Theme,
+    rect: Rect,
     title: &str,
     subtitle: &str,
     right: f32,
-    highlighted: bool,
-) -> Rect {
-    let theme = &app.theme;
-    let w = ui.available_width();
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(w, 12.0 * 2.0 + SMALL_BUTTON_H), Sense::hover());
-    let (fill, border) = if highlighted {
-        (theme.selected, theme.accent)
-    } else {
-        (theme.surface, theme.border)
-    };
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        paint::radius(theme),
-        c(fill),
-        Stroke::new(1.0, c(border)),
-        StrokeKind::Inside,
-    );
+) {
     let tx = rect.min.x + 14.0;
     let tw = (rect.max.x - 14.0 - right - 12.0 - tx).max(20.0);
     let name = paint::line(painter, title, paint::strong(size::BODY), c(theme.text), tw);
@@ -534,6 +557,35 @@ fn row_frame(
     let nh = name.size().y;
     painter.galley(Pos2::new(tx, top), name, c(theme.text));
     painter.galley(Pos2::new(tx, top + nh + 2.0), sub, c(theme.text_muted));
+}
+
+/// A list row's frame with a title and subtitle on the left; `right` is
+/// the width kept free at the right. Returns the row rect.
+fn row_frame(
+    app: &App,
+    ui: &mut Ui,
+    title: &str,
+    subtitle: &str,
+    right: f32,
+    highlighted: bool,
+) -> Rect {
+    let theme = &app.theme;
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::hover());
+    let (fill, border) = if highlighted {
+        (theme.selected, theme.accent)
+    } else {
+        (theme.surface, theme.border)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        paint::radius(theme),
+        c(fill),
+        Stroke::new(1.0, c(border)),
+        StrokeKind::Inside,
+    );
+    row_texts(painter, theme, rect, title, subtitle, right);
     rect
 }
 
@@ -577,8 +629,44 @@ fn pending_row(app: &mut App, ui: &mut Ui, row: &PendingRow) {
     }
 }
 
-fn guest_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
+/// A guest: name, virtual IP and "Quitar" for the whole device, then a
+/// line per owner device with a chip per port (a click asks to take that
+/// port away) and "+ Otro puerto", as in "Qué puede usar".
+fn guest_row(app: &mut App, ui: &mut Ui, snap: &Snapshot, row: &GuestRow) {
     let theme = app.theme;
+    let w = ui.available_width();
+    let inner_w = w - 28.0;
+    let owners = snap.owners();
+    let layouts: Vec<DeviceLayout> =
+        row.devices
+            .iter()
+            .map(|d| {
+                let adding =
+                    app.invites.in_flight.iter().any(
+                        |j| matches!(j, Job::AddPort(p) if p.guest == row.id && p.device == d.id),
+                    );
+                let add = if adding {
+                    Add::Working
+                } else if owners.iter().any(|(id, _)| *id == d.id) {
+                    Add::Offered
+                } else {
+                    Add::Hidden
+                };
+                layout_device(app, ui, d, inner_w, add)
+            })
+            .collect();
+    let h = ROW_H + layouts.iter().map(DeviceLayout::block_height).sum::<f32>();
+    let (card, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter().clone();
+    painter.rect(
+        card,
+        paint::radius(&theme),
+        c(theme.surface),
+        Stroke::new(1.0, c(theme.border)),
+        StrokeKind::Inside,
+    );
+    let rect = Rect::from_min_size(card.min, Vec2::new(w, ROW_H));
+
     let removing = app.invites.busy(&Job::Remove(row.id));
     let label = app.t(if removing {
         "invites.removing"
@@ -586,7 +674,7 @@ fn guest_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
         "invites.remove"
     });
     let bw = small_width(ui, &label, Small::Danger);
-    let rect = row_frame(app, ui, &row.name, &row.subtitle, bw, false);
+    row_texts(&painter, &theme, rect, &row.name, &row.subtitle, bw);
     let brect = Rect::from_min_size(
         Pos2::new(
             rect.max.x - 14.0 - bw,
@@ -604,25 +692,146 @@ fn guest_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
         !removing,
     ) {
         app.invites.confirm_remove = Some(row.id);
+        app.invites.confirm_port = None;
+    }
+
+    let mut y = rect.max.y;
+    let mut actions: Vec<(DeviceId, Action)> = Vec::new();
+    for (device, l) in row.devices.iter().zip(&layouts) {
+        let focus = device.draft.is_some() && std::mem::take(&mut app.invites.focus_guest_draft);
+        let lines = Lines {
+            salt: row.id.0,
+            x0: card.min.x + 14.0,
+            x1: card.max.x - 14.0,
+            chips: Chips::Remove,
+            locked: removing,
+            focus,
+        };
+        for action in device_lines(app, ui, device, l, y, &lines) {
+            actions.push((device.id, action));
+        }
+        y += l.block_height();
+    }
+    for (device, action) in actions {
+        guest_action(app, row, device, action);
+    }
+}
+
+/// What a click or a key in a guest's device line does.
+fn guest_action(app: &mut App, row: &GuestRow, device: DeviceId, action: Action) {
+    let inv = &mut app.invites;
+    match action {
+        Action::Chip(port) => {
+            let left = model::without_port(&row.access, device, port);
+            inv.confirm_port = Some(PortConfirm {
+                at: GuestPort {
+                    guest: row.id,
+                    device,
+                    port,
+                },
+                last: left == Without::Last,
+            });
+            inv.confirm_remove = None;
+        }
+        Action::Open => {
+            inv.guest_draft = Some(GuestDraft::new(row.id, device));
+            inv.focus_guest_draft = true;
+        }
+        Action::Typed(text) => {
+            if let Some(d) = &mut inv.guest_draft {
+                d.text = text;
+            }
+        }
+        Action::Commit => {
+            let Some(d) = &mut inv.guest_draft else {
+                return;
+            };
+            match d.port(&row.access) {
+                Ok(port) => {
+                    inv.guest_draft = None;
+                    if let Some(port) = port {
+                        inv.action_error = None;
+                        inv.send(Job::AddPort(port));
+                    }
+                }
+                Err(e) => {
+                    d.error = Some(e);
+                    inv.focus_guest_draft = true;
+                }
+            }
+        }
+        Action::Cancel => inv.guest_draft = None,
     }
 }
 
 /// "¿Quitar a Pablo de tu red?" with "Quitar" and "Cancelar".
 fn confirm_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
+    let removing = app.invites.busy(&Job::Remove(row.id));
+    let title = app
+        .texts
+        .tf("invites.remove.confirm", &[("name", &row.name)]);
+    let body = app.t("invites.remove.confirm_body");
+    let yes = app.t("invites.remove");
+    match confirm_card(app, ui, row.id, &title, &body, &yes, removing) {
+        Some(true) => remove(app, row.id),
+        Some(false) => app.invites.confirm_remove = None,
+        None => {}
+    }
+}
+
+/// "¿Quitar el acceso de Pablo al puerto 25565 en ArcadiaPC?", or, for the
+/// last port, the offer to remove the device. False when no port of this
+/// guest is being asked about.
+fn confirm_port_row(app: &mut App, ui: &mut Ui, snap: &Snapshot, row: &GuestRow) -> bool {
+    let Some(confirm) = app.invites.confirm_port.filter(|p| p.at.guest == row.id) else {
+        return false;
+    };
+    let names = snap.names();
+    let name = |id: DeviceId| model::device_name(&app.texts, &names, id);
+    let Some(ask) = model::port_removal(&app.texts, &row.name, &row.access, confirm.at, &name)
+    else {
+        return false;
+    };
+    let (yes, working) = if ask.last {
+        ("invites.remove.device", removing(app, row.id))
+    } else {
+        ("invites.remove", removing_port(app, ask.at))
+    };
+    let yes = app.t(yes);
+    match confirm_card(app, ui, row.id, &ask.title, &ask.body, &yes, working) {
+        Some(true) if ask.last => remove(app, row.id),
+        Some(true) => remove_port(app, ask.at),
+        Some(false) => app.invites.confirm_port = None,
+        None => {}
+    }
+    true
+}
+
+/// A confirmation in a guest's row: `yes` (or "Quitando…" while `working`)
+/// and "Cancelar". `Some(true)` when `yes` was clicked, `Some(false)` for
+/// "Cancelar".
+fn confirm_card(
+    app: &App,
+    ui: &mut Ui,
+    guest: DeviceId,
+    title: &str,
+    body: &str,
+    yes: &str,
+    working: bool,
+) -> Option<bool> {
     let theme = app.theme;
     let w = ui.available_width();
     let painter = ui.painter().clone();
     let title = paint::wrapped(
         &painter,
-        &app.texts
-            .tf("invites.remove.confirm", &[("name", &row.name)]),
+        title,
         paint::strong(size::BODY),
         c(theme.text),
         w - 28.0,
     );
     let body = paint::wrapped(
         &painter,
-        &app.t("invites.remove.confirm_body"),
+        body,
         paint::body(size::SMALL),
         c(theme.text_muted),
         w - 28.0,
@@ -645,12 +854,11 @@ fn confirm_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
     painter.galley(Pos2::new(x, y), body, c(theme.text_muted));
     y += bh + 10.0;
 
-    let removing = app.invites.busy(&Job::Remove(row.id));
-    let yes = app.t(if removing {
-        "invites.removing"
+    let yes = if working {
+        app.t("invites.removing")
     } else {
-        "invites.remove"
-    });
+        yes.to_string()
+    };
     let no = app.t("invites.cancel");
     let yw = small_width(ui, &yes, Small::Danger);
     let nw = small_width(ui, &no, Small::Neutral);
@@ -663,25 +871,25 @@ fn confirm_row(app: &mut App, ui: &mut Ui, row: &GuestRow) {
         ui,
         &theme,
         yrect,
-        ("remove-yes", row.id.0),
+        ("remove-yes", guest.0),
         &yes,
         Small::Danger,
-        !removing,
+        !working,
     ) {
-        app.invites.action_error = None;
-        app.invites.send(Job::Remove(row.id));
+        return Some(true);
     }
     if small_button(
         ui,
         &theme,
         nrect,
-        ("remove-no", row.id.0),
+        ("remove-no", guest.0),
         &no,
         Small::Neutral,
-        !removing,
+        !working,
     ) {
-        app.invites.confirm_remove = None;
+        return Some(false);
     }
+    None
 }
 
 // ---------------------------------------------------------- the form
@@ -858,10 +1066,12 @@ fn audience_cards(app: &mut App, ui: &mut Ui, locked: bool) {
     }
 }
 
-/// One item of a device's line in "Qué puede usar".
+/// One item of a device's line in "Qué puede usar" or a guest's row.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Item {
     Chip(usize),
+    /// "sin acceso": a guest with no port on this device.
+    NoAccess,
     AddPort,
     Draft,
     Commit,
@@ -895,13 +1105,39 @@ fn line_width(widths: &[f32], line: &[usize], gap: f32) -> f32 {
     line.iter().map(|&i| widths[i]).sum::<f32>() + gap * line.len().saturating_sub(1) as f32
 }
 
-/// Geometry of one device in "Qué puede usar".
+/// "+ Otro puerto" on a device's line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Add {
+    Offered,
+    /// "Añadiendo…" while the coordinator is asked.
+    Working,
+    /// The device is not in the network any more.
+    Hidden,
+}
+
+/// Geometry of one device in "Qué puede usar" or a guest's row.
 struct DeviceLayout {
     items: Vec<Item>,
     widths: Vec<f32>,
     lines: Vec<Vec<usize>>,
     height: f32,
+    add: Add,
     error: Option<std::sync::Arc<egui::Galley>>,
+}
+
+impl DeviceLayout {
+    /// With the line above it and the space around.
+    fn block_height(&self) -> f32 {
+        1.0 + 8.0 + self.height + 10.0
+    }
+}
+
+fn add_label(app: &App, add: Add) -> String {
+    app.t(if add == Add::Working {
+        "invites.adding"
+    } else {
+        "invites.form.add_port"
+    })
 }
 
 fn chip_width(ui: &Ui, label: &str) -> f32 {
@@ -911,7 +1147,13 @@ fn chip_width(ui: &Ui, label: &str) -> f32 {
     12.0 + 13.0 + 8.0 + g.size().x + 12.0
 }
 
-fn layout_device(app: &App, ui: &Ui, device: &model::DeviceAccess, w: f32) -> DeviceLayout {
+fn layout_device(
+    app: &App,
+    ui: &Ui,
+    device: &model::DeviceAccess,
+    w: f32,
+    add: Add,
+) -> DeviceLayout {
     let texts = &app.texts;
     let mut items: Vec<Item> = (0..device.chips.len()).map(Item::Chip).collect();
     let mut widths: Vec<f32> = device
@@ -919,18 +1161,23 @@ fn layout_device(app: &App, ui: &Ui, device: &model::DeviceAccess, w: f32) -> De
         .iter()
         .map(|chip| chip_width(ui, &chip.label(texts)))
         .collect();
+    if device.chips.is_empty() {
+        let g = ui.painter().layout_no_wrap(
+            texts.t("devices.access.none"),
+            paint::body(13.0),
+            Color32::WHITE,
+        );
+        items.push(Item::NoAccess);
+        widths.push(g.size().x);
+    }
     if device.draft.is_some() {
         items.extend([Item::Draft, Item::Commit, Item::Cancel]);
         widths.push(DRAFT_W);
         widths.push(small_width(ui, &texts.t("invites.form.add"), Small::Link));
         widths.push(small_width(ui, &texts.t("invites.cancel"), Small::Link));
-    } else {
+    } else if add != Add::Hidden {
         items.push(Item::AddPort);
-        widths.push(small_width(
-            ui,
-            &texts.t("invites.form.add_port"),
-            Small::Link,
-        ));
+        widths.push(small_width(ui, &add_label(app, add), Small::Link));
     }
     let name_w = ui
         .painter()
@@ -962,7 +1209,60 @@ fn layout_device(app: &App, ui: &Ui, device: &model::DeviceAccess, w: f32) -> De
         widths,
         lines,
         height,
+        add,
         error,
+    }
+}
+
+/// A port a guest has: the player chips' pill with an x in the danger
+/// colour (a drawn shape, as every icon). As wide as [`chip_width`].
+fn paint_port_chip(
+    ui: &Ui,
+    theme: &Theme,
+    rect: Rect,
+    response: &Response,
+    label: &str,
+    enabled: bool,
+) {
+    let painter = ui.painter();
+    let pill = CornerRadius::same((rect.height() / 2.0) as u8);
+    let border = if enabled && response.hovered() {
+        theme.danger
+    } else {
+        theme.border
+    };
+    painter.rect(
+        rect,
+        pill,
+        c(theme.raised),
+        Stroke::new(1.0, c(border)),
+        StrokeKind::Inside,
+    );
+    let dim = |colour: Color32| {
+        if enabled {
+            colour
+        } else {
+            colour.gamma_multiply(0.6)
+        }
+    };
+    let fg = dim(c(theme.text));
+    let g = painter.layout_no_wrap(label.to_string(), paint::body(13.0), fg);
+    paint::galley_mid(painter, g, rect.min.x + 12.0, rect.center().y, fg);
+    let centre = Pos2::new(rect.max.x - 12.0 - 6.5, rect.center().y);
+    let stroke = Stroke::new(1.6, dim(c(theme.danger)));
+    for (dx, dy) in [(4.0, 4.0), (4.0, -4.0)] {
+        painter.line_segment(
+            [centre - Vec2::new(dx, dy), centre + Vec2::new(dx, dy)],
+            stroke,
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            pill,
+            Stroke::new(2.0, c(theme.accent)),
+            StrokeKind::Outside,
+        );
     }
 }
 
@@ -1020,10 +1320,188 @@ fn paint_chip(ui: &Ui, theme: &Theme, rect: Rect, response: &Response, label: &s
 
 /// What happened in one device's line.
 enum Action {
-    Toggle(u16),
+    /// A chip was clicked: this port.
+    Chip(u16),
     Open,
+    /// The field's new text.
+    Typed(String),
     Commit,
     Cancel,
+}
+
+/// What a device's chips are for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chips {
+    /// The new-invite form: on or off.
+    Toggle,
+    /// A guest's row: a click asks to take the port away.
+    Remove,
+}
+
+/// Where and how a device's lines are drawn.
+struct Lines {
+    /// Tells the same device apart in several rows (the guest's id).
+    salt: u64,
+    x0: f32,
+    x1: f32,
+    chips: Chips,
+    locked: bool,
+    /// Give the open field the keyboard.
+    focus: bool,
+}
+
+/// One device at `y`: a line above, its name at the left and its items at
+/// the right, then why a typed port was not added.
+/// [`DeviceLayout::block_height`] high.
+fn device_lines(
+    app: &App,
+    ui: &mut Ui,
+    device: &model::DeviceAccess,
+    l: &DeviceLayout,
+    y: f32,
+    how: &Lines,
+) -> Vec<Action> {
+    let theme = app.theme;
+    let painter = ui.painter().clone();
+    let (x0, x1, locked) = (how.x0, how.x1, how.locked);
+    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+    let escape = ui.input(|i| i.key_pressed(Key::Escape));
+    let mut actions = Vec::new();
+    paint::hline(&painter, x0, x1, y, c(theme.border));
+    let y = y + 1.0 + 8.0;
+    let name = paint::line(
+        &painter,
+        &device.name,
+        paint::strong(size::BODY),
+        c(theme.text),
+        (x1 - x0) * 0.6,
+    );
+    paint::galley_mid(&painter, name, x0, y + LINE_H / 2.0, c(theme.text));
+    for (n, line) in l.lines.iter().enumerate() {
+        let ly = y + n as f32 * (LINE_H + GAP);
+        let mut x = x1 - line_width(&l.widths, line, GAP);
+        for &i in line {
+            let iw = l.widths[i];
+            let mid = ly + LINE_H / 2.0;
+            let chip_rect =
+                Rect::from_min_size(Pos2::new(x, mid - CHIP_H / 2.0), Vec2::new(iw, CHIP_H));
+            let line_rect =
+                Rect::from_min_size(Pos2::new(x, mid - LINE_H / 2.0), Vec2::new(iw, LINE_H));
+            match l.items[i] {
+                Item::Chip(k) => {
+                    let chip = device.chips[k];
+                    let sense = if locked {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    };
+                    let id = ui
+                        .scope_id()
+                        .with(("chip", how.salt, device.id.0, chip.port));
+                    let mut resp = ui.interact(chip_rect, id, sense);
+                    if !locked {
+                        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let label = chip.label(&app.texts);
+                    match how.chips {
+                        Chips::Toggle => {
+                            paint_chip(ui, &theme, chip_rect, &resp, &label, chip.on);
+                        }
+                        Chips::Remove => {
+                            paint_port_chip(ui, &theme, chip_rect, &resp, &label, !locked);
+                            resp = resp.on_hover_text(app.texts.tf(
+                                "invites.port_remove.hint",
+                                &[("port", &chip.port.to_string()), ("device", &device.name)],
+                            ));
+                        }
+                    }
+                    if resp.clicked() {
+                        actions.push(Action::Chip(chip.port));
+                    }
+                }
+                Item::NoAccess => {
+                    let g = painter.layout_no_wrap(
+                        app.t("devices.access.none"),
+                        paint::body(13.0),
+                        c(theme.text_muted),
+                    );
+                    paint::galley_mid(&painter, g, x, mid, c(theme.text_muted));
+                }
+                Item::AddPort => {
+                    if small_button(
+                        ui,
+                        &theme,
+                        line_rect,
+                        ("add-port", how.salt, device.id.0),
+                        &add_label(app, l.add),
+                        Small::Link,
+                        !locked && l.add == Add::Offered,
+                    ) {
+                        actions.push(Action::Open);
+                    }
+                }
+                Item::Draft => {
+                    let mut dui = ui.new_child(
+                        UiBuilder::new()
+                            .id_salt(("draft", how.salt, device.id.0))
+                            .max_rect(chip_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    let mut text = device.draft.clone().unwrap_or_default();
+                    let edit = TextEdit::singleline(&mut text)
+                        .hint_text(app.t("invites.form.port_hint"))
+                        .font(paint::body(13.0))
+                        .char_limit(6)
+                        .desired_width(iw - 12.0);
+                    let resp = dui.add(edit);
+                    if how.focus {
+                        resp.request_focus();
+                    }
+                    if resp.changed() {
+                        actions.push(Action::Typed(text));
+                    }
+                    if escape && (resp.has_focus() || resp.lost_focus()) {
+                        actions.push(Action::Cancel);
+                    } else if enter && resp.lost_focus() {
+                        actions.push(Action::Commit);
+                    }
+                }
+                Item::Commit | Item::Cancel => {
+                    let commit = l.items[i] == Item::Commit;
+                    let text = app.t(if commit {
+                        "invites.form.add"
+                    } else {
+                        "invites.cancel"
+                    });
+                    if small_button(
+                        ui,
+                        &theme,
+                        line_rect,
+                        (
+                            if commit { "commit" } else { "cancel" },
+                            how.salt,
+                            device.id.0,
+                        ),
+                        &text,
+                        Small::Link,
+                        !locked,
+                    ) {
+                        actions.push(if commit {
+                            Action::Commit
+                        } else {
+                            Action::Cancel
+                        });
+                    }
+                }
+            }
+            x += iw + GAP;
+        }
+    }
+    if let Some(g) = &l.error {
+        let ey = y + l.height - g.size().y;
+        painter.galley(Pos2::new(x0, ey), g.clone(), c(theme.warn));
+    }
+    actions
 }
 
 /// "Qué puede usar": per owner device its port chips, then what the code
@@ -1053,15 +1531,13 @@ fn access_card(app: &mut App, ui: &mut Ui, locked: bool) {
             .form
             .devices
             .iter()
-            .map(|d| layout_device(app, ui, d, inner_w))
+            .map(|d| layout_device(app, ui, d, inner_w, Add::Offered))
             .collect()
     } else {
         Vec::new()
     };
     let mut h = 14.0 + title.size().y + 10.0;
-    for l in &layouts {
-        h += 1.0 + 8.0 + l.height + 10.0;
-    }
+    h += layouts.iter().map(DeviceLayout::block_height).sum::<f32>();
     h += summary.size().y + 14.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     painter.rect(
@@ -1079,149 +1555,21 @@ fn access_card(app: &mut App, ui: &mut Ui, locked: bool) {
     y += th + 10.0;
 
     let mut actions: Vec<(DeviceId, Action)> = Vec::new();
-    let enter = ui.input(|i| i.key_pressed(Key::Enter));
-    let escape = ui.input(|i| i.key_pressed(Key::Escape));
     let devices = app.invites.form.devices.clone();
     for (device, l) in devices.iter().zip(&layouts) {
-        paint::hline(&painter, x0, x1, y, c(theme.border));
-        y += 1.0 + 8.0;
-        let name = paint::line(
-            &painter,
-            &device.name,
-            paint::strong(size::BODY),
-            c(theme.text),
-            inner_w * 0.6,
-        );
-        paint::galley_mid(&painter, name, x0, y + LINE_H / 2.0, c(theme.text));
-        for (n, line) in l.lines.iter().enumerate() {
-            let ly = y + n as f32 * (LINE_H + GAP);
-            let mut x = x1 - line_width(&l.widths, line, GAP);
-            for &i in line {
-                let iw = l.widths[i];
-                let mid = ly + LINE_H / 2.0;
-                match l.items[i] {
-                    Item::Chip(k) => {
-                        let chip = device.chips[k];
-                        let r = Rect::from_min_size(
-                            Pos2::new(x, mid - CHIP_H / 2.0),
-                            Vec2::new(iw, CHIP_H),
-                        );
-                        let sense = if locked {
-                            Sense::hover()
-                        } else {
-                            Sense::click()
-                        };
-                        let mut resp = ui.interact(
-                            r,
-                            ui.scope_id().with(("chip", device.id.0, chip.port)),
-                            sense,
-                        );
-                        if !locked {
-                            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                        }
-                        paint_chip(ui, &theme, r, &resp, &chip.label(&app.texts), chip.on);
-                        if resp.clicked() {
-                            actions.push((device.id, Action::Toggle(chip.port)));
-                        }
-                    }
-                    Item::AddPort => {
-                        let r = Rect::from_min_size(
-                            Pos2::new(x, mid - LINE_H / 2.0),
-                            Vec2::new(iw, LINE_H),
-                        );
-                        if small_button(
-                            ui,
-                            &theme,
-                            r,
-                            ("add-port", device.id.0),
-                            &app.t("invites.form.add_port"),
-                            Small::Link,
-                            !locked,
-                        ) {
-                            actions.push((device.id, Action::Open));
-                        }
-                    }
-                    Item::Draft => {
-                        let r = Rect::from_min_size(
-                            Pos2::new(x, mid - CHIP_H / 2.0),
-                            Vec2::new(iw, CHIP_H),
-                        );
-                        let mut dui = ui.new_child(
-                            UiBuilder::new()
-                                .id_salt(("draft", device.id.0))
-                                .max_rect(r)
-                                .layout(Layout::left_to_right(Align::Center)),
-                        );
-                        let mut text = device.draft.clone().unwrap_or_default();
-                        let edit = TextEdit::singleline(&mut text)
-                            .hint_text(app.t("invites.form.port_hint"))
-                            .font(paint::body(13.0))
-                            .char_limit(6)
-                            .desired_width(iw - 12.0);
-                        let resp = dui.add(edit);
-                        if app.invites.focus_draft {
-                            resp.request_focus();
-                            app.invites.focus_draft = false;
-                        }
-                        if let Some(d) = app
-                            .invites
-                            .form
-                            .devices
-                            .iter_mut()
-                            .find(|d| d.id == device.id)
-                        {
-                            if d.draft.is_some() {
-                                d.draft = Some(text);
-                            }
-                        }
-                        if escape && (resp.has_focus() || resp.lost_focus()) {
-                            actions.push((device.id, Action::Cancel));
-                        } else if enter && resp.lost_focus() {
-                            actions.push((device.id, Action::Commit));
-                        }
-                    }
-                    Item::Commit | Item::Cancel => {
-                        let commit = l.items[i] == Item::Commit;
-                        let r = Rect::from_min_size(
-                            Pos2::new(x, mid - LINE_H / 2.0),
-                            Vec2::new(iw, LINE_H),
-                        );
-                        let text = app.t(if commit {
-                            "invites.form.add"
-                        } else {
-                            "invites.cancel"
-                        });
-                        if small_button(
-                            ui,
-                            &theme,
-                            r,
-                            (if commit { "commit" } else { "cancel" }, device.id.0),
-                            &text,
-                            Small::Link,
-                            !locked,
-                        ) {
-                            actions.push((
-                                device.id,
-                                if commit {
-                                    Action::Commit
-                                } else {
-                                    Action::Cancel
-                                },
-                            ));
-                        }
-                    }
-                }
-                x += iw + GAP;
-            }
+        let focus = device.draft.is_some() && std::mem::take(&mut app.invites.focus_draft);
+        let lines = Lines {
+            salt: 0,
+            x0,
+            x1,
+            chips: Chips::Toggle,
+            locked,
+            focus,
+        };
+        for action in device_lines(app, ui, device, l, y, &lines) {
+            actions.push((device.id, action));
         }
-        let n = l.lines.len() as f32;
-        y += n * LINE_H + (n - 1.0) * GAP;
-        if let Some(g) = &l.error {
-            y += 6.0;
-            painter.galley(Pos2::new(x0, y), g.clone(), c(theme.warn));
-            y += g.size().y;
-        }
-        y += 10.0;
+        y += l.block_height();
     }
     painter.galley(Pos2::new(x0, y), summary, c(theme.text_muted));
 
@@ -1231,7 +1579,15 @@ fn access_card(app: &mut App, ui: &mut Ui, locked: bool) {
     for (device, action) in actions {
         let form = &mut app.invites.form;
         match action {
-            Action::Toggle(port) => form.toggle(device, port),
+            Action::Chip(port) => form.toggle(device, port),
+            Action::Typed(text) => {
+                if let Some(d) = form.devices.iter_mut().find(|d| d.id == device) {
+                    if d.draft.is_some() {
+                        d.draft = Some(text);
+                    }
+                }
+                continue;
+            }
             Action::Open => {
                 form.open_draft(device);
                 app.invites.focus_draft = true;
