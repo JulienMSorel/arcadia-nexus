@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use nexus_core::device::{DeviceId, Role};
 use nexus_core::proto::server::{DuckDnsStatus, PortCheck, PortState, ServerStatus};
+use nexus_core::proto::Reach;
 use nexus_net::engine::PeerStatus;
 use nexus_net::KnownPeer;
 use serde::{Deserialize, Serialize};
@@ -120,6 +121,10 @@ pub struct PeerEntry {
     /// Owner or guest (with its ports); `None` until known.
     #[serde(default)]
     pub role: Option<Role>,
+    /// What this device may reach on the peer, as the coordinator said at
+    /// the last sync; `None` until known and in files written before P3-06.
+    #[serde(default)]
+    pub reach: Option<Reach>,
     #[serde(default)]
     pub endpoint: Option<SocketAddr>,
     /// `None` while not connected.
@@ -191,7 +196,7 @@ pub struct Tracker {
 
 impl Tracker {
     /// The agent starting at `now` as `this` device, with the peers of the
-    /// last run (handshake times kept, not connected yet).
+    /// last run (roles, reach and handshake times kept, not connected yet).
     pub fn new(this: ThisDevice, coordinator: &str, cached: &[PeerState], now: u64) -> Tracker {
         let peers = cached
             .iter()
@@ -199,7 +204,8 @@ impl Tracker {
                 device_id: p.peer.device_id,
                 name: p.peer.name.clone(),
                 virtual_ip: p.peer.virtual_ip,
-                role: None,
+                role: p.peer.role.clone(),
+                reach: p.peer.reach.clone(),
                 endpoint: p.peer.endpoint,
                 path: None,
                 last_handshake: p.last_handshake,
@@ -228,7 +234,9 @@ impl Tracker {
     }
 
     /// A successful sync at `now` with the coordinator's current peers.
-    /// Counters and handshakes of peers that stay are kept.
+    /// Counters and handshakes of peers that stay are kept; role and reach
+    /// are the coordinator's of this sync, so a port given or taken away
+    /// shows at once.
     pub fn synced(&mut self, peers: &[KnownPeer], now: u64) {
         let old: HashMap<Ipv4Addr, PeerEntry> = self
             .file
@@ -246,7 +254,11 @@ impl Tracker {
                     device_id: k.device_id,
                     name: k.name.clone(),
                     virtual_ip: k.virtual_ip,
-                    role: self.roles.get(&k.device_id).cloned(),
+                    role: k
+                        .role
+                        .clone()
+                        .or_else(|| self.roles.get(&k.device_id).cloned()),
+                    reach: k.reach.clone(),
                     endpoint: kept.and_then(|o| o.endpoint).or(k.endpoint),
                     path: kept.and_then(|o| o.path).or(k.path),
                     last_handshake: kept.and_then(|o| o.last_handshake),
@@ -473,6 +485,49 @@ mod tests {
     }
 
     #[test]
+    fn role_and_reach_follow_every_sync() {
+        let ports = |list: &[u16]| Reach::Ports {
+            ports: list.iter().copied().collect(),
+        };
+        // A guest device's cache: known before the first sync.
+        let mut pc = known(2);
+        pc.role = Some(Role::Owner);
+        pc.reach = Some(ports(&[25565, 8080]));
+        let cached = vec![PeerState {
+            peer: pc.clone(),
+            last_handshake: None,
+        }];
+        let mut t = Tracker::new(this(), "h:8443", &cached, 0);
+        let p = t.snapshot(0).peers[0].clone();
+        assert_eq!(p.role, Some(Role::Owner));
+        assert_eq!(p.reach, Some(ports(&[25565, 8080])));
+
+        // One port taken away: the next sync shows it.
+        pc.reach = Some(ports(&[25565]));
+        t.synced(&[pc], 15);
+        let json = t.snapshot(15).to_json();
+        let f = StatusFile::parse(&json).unwrap();
+        assert_eq!(f.peers[0].reach, Some(ports(&[25565])));
+
+        // On an owner device a guest's new ports win over the older fetch.
+        let mut t = Tracker::new(this(), "h:8443", &[], 0);
+        let mut guest = known(9);
+        guest.role = Some(Role::guest([(DeviceId(1), [25565, 8080])]));
+        guest.reach = Some(Reach::All);
+        t.synced(&[guest.clone()], 10);
+        t.set_roles(
+            Role::Owner,
+            HashMap::from([(DeviceId(9), guest.role.clone().unwrap())]),
+            10,
+        );
+        guest.role = Some(Role::guest([(DeviceId(1), [25565])]));
+        t.synced(&[guest.clone()], 25);
+        let p = &t.snapshot(25).peers[0];
+        assert_eq!(p.role, guest.role);
+        assert_eq!(p.reach, Some(Reach::All));
+    }
+
+    #[test]
     fn file_round_trips_and_reads_older_or_newer_shapes() {
         let mut t = Tracker::new(this(), "example.duckdns.org:8443", &[], 7);
         t.synced(&[known(2)], 8);
@@ -489,6 +544,7 @@ mod tests {
         assert_eq!(f.updated, 5);
         assert_eq!(f.peers[0].tx_bytes, 0);
         assert_eq!(f.peers[0].role, None);
+        assert_eq!(f.peers[0].reach, None, "a file from before P3-06");
         assert!(f.server.is_none());
         let with_server = r#"{"server": {"duckdns_name": "example.duckdns.org",
             "ports_open": 2, "ports_total": 2, "checked": 4}}"#;

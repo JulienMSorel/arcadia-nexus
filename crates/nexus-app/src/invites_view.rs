@@ -1,13 +1,14 @@
 //! The Invites screen's logic, without egui or I/O (P2-04, mockup
 //! `Invitaciones.dc.html`): the "New invite" form (who it is for, port
 //! chips per owner device, validation), the pending invites and guest
-//! lists built from the coordinator's answers, time-left texts, and the
-//! en/es messages for what can go wrong. Everything here is unit tested;
+//! lists built from the coordinator's answers, taking one port from a guest
+//! or giving it one (P3-06), time-left texts, and the en/es messages for
+//! what can go wrong. Everything here is unit tested;
 //! `gui::invites` draws it and `invite_worker` talks to the coordinator.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexus_core::device::{DeviceId, Role};
+use nexus_core::device::{DeviceId, GuestAccess, Role};
 use nexus_core::proto::{self, ErrorCode, InviteInfo, InviteState};
 use nexus_net::CoordError;
 
@@ -195,6 +196,161 @@ impl DeviceAccess {
 
     pub fn selected(&self) -> BTreeSet<u16> {
         self.chips.iter().filter(|c| c.on).map(|c| c.port).collect()
+    }
+}
+
+// -------------------------------------------------- one port of a guest
+
+/// One port a guest has (or gets) on one owner device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestPort {
+    pub guest: DeviceId,
+    pub device: DeviceId,
+    pub port: u16,
+}
+
+/// What is left of a guest's access without one port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Without {
+    /// The guest does not have that port (any more): nothing to change.
+    NotThere,
+    /// It is the guest's only port on every device. The coordinator refuses
+    /// an empty access, so the device has to be removed instead.
+    Last,
+    /// The whole new access: every other port, on every device.
+    Keeps(GuestAccess),
+}
+
+/// `access` without `port` on `device`; everything else stays.
+pub fn without_port(access: &GuestAccess, device: DeviceId, port: u16) -> Without {
+    if !access.get(&device).is_some_and(|p| p.contains(&port)) {
+        return Without::NotThere;
+    }
+    let mut left = access.clone();
+    if let Some(ports) = left.get_mut(&device) {
+        ports.remove(&port);
+    }
+    left.retain(|_, ports| !ports.is_empty());
+    if left.is_empty() {
+        Without::Last
+    } else {
+        Without::Keeps(left)
+    }
+}
+
+/// `access` plus `port` on `device`; `None` when the guest has it already.
+pub fn with_port(access: &GuestAccess, device: DeviceId, port: u16) -> Option<GuestAccess> {
+    let mut more = access.clone();
+    more.retain(|_, ports| !ports.is_empty());
+    more.entry(device).or_default().insert(port).then_some(more)
+}
+
+/// Taking one port away from a guest, as its row asks about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortRemoval {
+    pub at: GuestPort,
+    /// The guest's last port on every device: the row offers to remove the
+    /// whole device instead.
+    pub last: bool,
+    pub title: String,
+    pub body: String,
+}
+
+/// The confirmation for taking the port `at` away from the guest `name`
+/// with `access`: which port on which device and what stays, or, for the
+/// last port, that the whole device goes. `None` when the guest does not
+/// have it.
+pub fn port_removal(
+    t: &Texts,
+    name: &str,
+    access: &GuestAccess,
+    at: GuestPort,
+    device_name: &dyn Fn(DeviceId) -> String,
+) -> Option<PortRemoval> {
+    let device = device_name(at.device);
+    let port = at.port.to_string();
+    let args = [("name", name), ("port", &port), ("device", &device)];
+    match without_port(access, at.device, at.port) {
+        Without::NotThere => None,
+        Without::Last => Some(PortRemoval {
+            at,
+            last: true,
+            title: t.tf("invites.remove.confirm", &args),
+            body: format!(
+                "{} {}",
+                t.tf("invites.port_remove.last", &args),
+                t.t("invites.remove.confirm_body")
+            ),
+        }),
+        Without::Keeps(access) => {
+            let rest = access_text(t, &Role::Guest { access }, device_name);
+            Some(PortRemoval {
+                at,
+                last: false,
+                title: t.tf("invites.port_remove.confirm", &args),
+                body: t.tf("invites.port_remove.keeps", &[("rest", &rest)]),
+            })
+        }
+    }
+}
+
+/// An open confirmation for one port. It remembers whether the row said
+/// "last port" when it opened: if that changes meanwhile (another of your
+/// devices changed the guest), the question closes, so its button never
+/// changes meaning under the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortConfirm {
+    pub at: GuestPort,
+    pub last: bool,
+}
+
+impl PortConfirm {
+    /// Does the question still hold for the guest's current `access`?
+    pub fn holds(&self, access: &GuestAccess) -> bool {
+        match without_port(access, self.at.device, self.at.port) {
+            Without::NotThere => false,
+            Without::Last => self.last,
+            Without::Keeps(_) => !self.last,
+        }
+    }
+}
+
+/// The "+ Otro puerto" field while it is open on an invited person's row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestDraft {
+    pub guest: DeviceId,
+    pub device: DeviceId,
+    pub text: String,
+    /// Why the typed port was not added.
+    pub error: Option<PortError>,
+}
+
+impl GuestDraft {
+    pub fn new(guest: DeviceId, device: DeviceId) -> Self {
+        GuestDraft {
+            guest,
+            device,
+            text: String::new(),
+            error: None,
+        }
+    }
+
+    /// The port to add for a guest with `access`: `Ok(None)` when it has
+    /// that port already (nothing to do).
+    pub fn port(&self, access: &GuestAccess) -> Result<Option<GuestPort>, PortError> {
+        let port = parse_port(&self.text)?;
+        let has = access.get(&self.device);
+        if has.is_some_and(|p| p.contains(&port)) {
+            return Ok(None);
+        }
+        if has.is_some_and(|p| p.len() >= MAX_PORTS_PER_DEVICE) {
+            return Err(PortError::TooMany);
+        }
+        Ok(Some(GuestPort {
+            guest: self.guest,
+            device: self.device,
+            port,
+        }))
     }
 }
 
@@ -410,6 +566,12 @@ impl Snapshot {
         list
     }
 
+    /// Guest `id`'s ports per owner device; `None` when no such guest is in
+    /// the network.
+    pub fn guest_access(&self, id: DeviceId) -> Option<&GuestAccess> {
+        guest_access(&self.peers, id)
+    }
+
     /// Is invite `id` still waiting to be used at `now`?
     pub fn is_pending(&self, id: u64, now: u64) -> Option<bool> {
         self.invites
@@ -417,6 +579,18 @@ impl Snapshot {
             .find(|i| i.id == id)
             .map(|i| is_pending(i, now))
     }
+}
+
+/// Guest `id`'s ports per owner device in the coordinator's answer.
+pub fn guest_access(peers: &proto::PeersResponse, id: DeviceId) -> Option<&GuestAccess> {
+    peers
+        .peers
+        .iter()
+        .find(|p| p.device.device_id == id)
+        .and_then(|p| match &p.device.role {
+            Role::Guest { access } => Some(access),
+            Role::Owner => None,
+        })
 }
 
 fn is_pending(invite: &InviteInfo, now: u64) -> bool {
@@ -442,8 +616,46 @@ pub struct PendingRow {
 pub struct GuestRow {
     pub id: DeviceId,
     pub name: String,
-    /// "100.64.0.9 · Minecraft en ArcadiaPC".
+    /// The virtual IP, "100.64.0.9".
     pub subtitle: String,
+    pub access: GuestAccess,
+    /// Its ports per owner device, as chips (Minecraft first): every owner
+    /// device, this one first, then any other the access names.
+    pub devices: Vec<DeviceAccess>,
+}
+
+/// The chips of a guest with `access`; `draft` is the open "+ Otro puerto"
+/// field, if it is this guest's.
+fn guest_devices(
+    t: &Texts,
+    access: &GuestAccess,
+    owners: &[(DeviceId, String)],
+    draft: Option<&GuestDraft>,
+) -> Vec<DeviceAccess> {
+    let unknown = access
+        .iter()
+        .filter(|(id, ports)| !ports.is_empty() && !owners.iter().any(|(o, _)| o == *id))
+        .map(|(id, _)| (*id, device_name(t, &BTreeMap::new(), *id)));
+    owners
+        .iter()
+        .cloned()
+        .chain(unknown)
+        .map(|(id, name)| {
+            let mut ports: Vec<u16> = access.get(&id).into_iter().flatten().copied().collect();
+            ports.sort_by_key(|p| (*p != MINECRAFT_PORT, *p));
+            let draft = draft.filter(|d| d.device == id);
+            DeviceAccess {
+                id,
+                name,
+                chips: ports
+                    .into_iter()
+                    .map(|port| Chip { port, on: true })
+                    .collect(),
+                draft: draft.map(|d| d.text.clone()),
+                error: draft.and_then(|d| d.error),
+            }
+        })
+        .collect()
 }
 
 /// Pending invites, newest first (used, expired and revoked ones are left
@@ -474,23 +686,23 @@ pub fn pending_rows(t: &Texts, snap: &Snapshot, now: u64, fresh: Option<u64>) ->
         .collect()
 }
 
-/// Guest devices, by name.
-pub fn guest_rows(t: &Texts, snap: &Snapshot) -> Vec<GuestRow> {
-    let names = snap.names();
-    let name = |id: DeviceId| device_name(t, &names, id);
+/// Guest devices, by name; `draft` is the open "+ Otro puerto" field.
+pub fn guest_rows(t: &Texts, snap: &Snapshot, draft: Option<&GuestDraft>) -> Vec<GuestRow> {
+    let owners = snap.owners();
     let mut rows: Vec<GuestRow> = snap
         .peers
         .peers
         .iter()
-        .filter(|p| !p.device.role.is_owner())
-        .map(|p| GuestRow {
-            id: p.device.device_id,
-            name: p.device.name.clone(),
-            subtitle: format!(
-                "{} · {}",
-                p.device.virtual_ip,
-                access_text(t, &p.device.role, &name)
-            ),
+        .filter_map(|p| match &p.device.role {
+            Role::Guest { access } => Some((&p.device, access)),
+            Role::Owner => None,
+        })
+        .map(|(d, access)| GuestRow {
+            id: d.device_id,
+            name: d.name.clone(),
+            subtitle: d.virtual_ip.to_string(),
+            access: access.clone(),
+            devices: guest_devices(t, access, &owners, draft.filter(|x| x.guest == d.device_id)),
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -532,6 +744,14 @@ pub enum Problem {
     /// `last_owner`, `remove_self`.
     LastOwner,
     RemoveSelf,
+    /// `not_a_guest`: an owner device has no ports to change.
+    NotAGuest,
+    /// The port asked away turned out to be the guest's last one, so
+    /// nothing was changed (no code: the app checks before asking).
+    LastPort,
+    /// The coordinator does not know the call that changes ports: it is
+    /// older than 0.2.0.
+    OldCoordinator,
     /// Anything else (internal errors, odd answers, newer codes).
     Other,
 }
@@ -548,6 +768,7 @@ impl Problem {
                 ErrorCode::InviteUsed => Problem::InviteUsed,
                 ErrorCode::LastOwner => Problem::LastOwner,
                 ErrorCode::RemoveSelf => Problem::RemoveSelf,
+                ErrorCode::NotAGuest => Problem::NotAGuest,
                 _ => Problem::Other,
             },
             CoordError::Resolve { .. } | CoordError::Connect { .. } | CoordError::Io(_) => {
@@ -573,6 +794,9 @@ impl Problem {
             Problem::InviteUsed => "invites.error.invite_used",
             Problem::LastOwner => "invites.error.last_owner",
             Problem::RemoveSelf => "invites.error.remove_self",
+            Problem::NotAGuest => "invites.error.not_a_guest",
+            Problem::LastPort => "invites.error.last_port",
+            Problem::OldCoordinator => "invites.error.old_coordinator",
             Problem::Other => "invites.error.other",
         }
     }
@@ -932,16 +1156,219 @@ mod tests {
         assert_eq!(rows[1].left, "vence en 3 h");
         assert!(!rows[1].fresh);
 
-        let guests = guest_rows(&t, &snap);
+        let guests = guest_rows(&t, &snap, None);
         let names: Vec<&str> = guests.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["Pablo", "Sofi"]);
-        assert_eq!(guests[0].subtitle, "100.64.0.9 · Minecraft en ArcadiaPC");
+        assert_eq!(guests[0].subtitle, "100.64.0.9");
         assert_eq!(guests[0].id, DeviceId(9));
+        assert_eq!(
+            chips(&t, &guests[0]),
+            ["ArcadiaPC: Minecraft · 25565", "Arcadia_Laptop: "]
+        );
 
         let en_rows = pending_rows(&en(), &snap, NOW, None);
         assert_eq!(en_rows[0].title, "For a friend");
         assert_eq!(en_rows[0].subtitle, "Minecraft on ArcadiaPC · just created");
         assert_eq!(en_rows[1].title, "For one of your devices");
+    }
+
+    /// "device: chip, chip" per device of a guest's row.
+    fn chips(t: &Texts, row: &GuestRow) -> Vec<String> {
+        row.devices
+            .iter()
+            .map(|d| {
+                let labels: Vec<String> = d.chips.iter().map(|c| c.label(t)).collect();
+                format!("{}: {}", d.name, labels.join(", "))
+            })
+            .collect()
+    }
+
+    const SOFI: DeviceId = DeviceId(10);
+
+    /// Sofi with two ports on the PC and one on the laptop.
+    fn three_ports() -> GuestAccess {
+        GuestAccess::from([
+            (PC, BTreeSet::from([8080, MINECRAFT_PORT])),
+            (LAPTOP, BTreeSet::from([25575])),
+        ])
+    }
+
+    fn at(device: DeviceId, port: u16) -> GuestPort {
+        GuestPort {
+            guest: SOFI,
+            device,
+            port,
+        }
+    }
+
+    #[test]
+    fn guest_rows_show_every_port_per_device() {
+        let t = es();
+        let mut snap = mockup();
+        let mut access = three_ports();
+        // A device that is not in the network (any more).
+        access.insert(DeviceId(7), BTreeSet::from([80]));
+        // An empty entry is no access.
+        access.insert(DeviceId(8), BTreeSet::new());
+        snap.peers.peers[0].device.role = Role::Guest { access };
+        let rows = guest_rows(&t, &snap, None);
+        assert_eq!(
+            chips(&t, &rows[1]),
+            [
+                "ArcadiaPC: Minecraft · 25565, 8080",
+                "Arcadia_Laptop: 25575",
+                "equipo #7: 80"
+            ]
+        );
+
+        // The open field shows on its guest and device only.
+        let mut draft = GuestDraft::new(SOFI, LAPTOP);
+        draft.text = "70000".into();
+        draft.error = Some(PortError::OutOfRange);
+        let rows = guest_rows(&t, &snap, Some(&draft));
+        assert!(rows[0].devices.iter().all(|d| d.draft.is_none()));
+        assert_eq!(rows[1].devices[0].draft, None);
+        assert_eq!(rows[1].devices[1].draft.as_deref(), Some("70000"));
+        assert_eq!(rows[1].devices[1].error, Some(PortError::OutOfRange));
+    }
+
+    #[test]
+    fn one_port_goes_and_the_others_stay() {
+        let access = three_ports();
+        assert_eq!(
+            without_port(&access, PC, MINECRAFT_PORT),
+            Without::Keeps(GuestAccess::from([
+                (PC, BTreeSet::from([8080])),
+                (LAPTOP, BTreeSet::from([25575])),
+            ]))
+        );
+        // A device's only port: the device leaves the access.
+        assert_eq!(
+            without_port(&access, LAPTOP, 25575),
+            Without::Keeps(GuestAccess::from([(
+                PC,
+                BTreeSet::from([8080, MINECRAFT_PORT])
+            )]))
+        );
+        // Not there: another device's port, an unknown device.
+        assert_eq!(without_port(&access, LAPTOP, 8080), Without::NotThere);
+        assert_eq!(without_port(&access, DeviceId(7), 8080), Without::NotThere);
+
+        // The last one on every device, empty entries aside.
+        let one = GuestAccess::from([
+            (PC, BTreeSet::from([MINECRAFT_PORT])),
+            (LAPTOP, BTreeSet::new()),
+        ]);
+        assert_eq!(without_port(&one, PC, MINECRAFT_PORT), Without::Last);
+        assert_eq!(
+            without_port(&GuestAccess::new(), PC, MINECRAFT_PORT),
+            Without::NotThere
+        );
+    }
+
+    #[test]
+    fn one_port_is_added_to_what_is_there() {
+        let access = three_ports();
+        let more = with_port(&access, LAPTOP, MINECRAFT_PORT).unwrap();
+        assert_eq!(more[&LAPTOP], BTreeSet::from([25575, MINECRAFT_PORT]));
+        assert_eq!(more[&PC], access[&PC]);
+        assert_eq!(with_port(&access, PC, 8080), None, "already there");
+        assert_eq!(
+            with_port(&GuestAccess::from([(PC, BTreeSet::new())]), LAPTOP, 80),
+            Some(GuestAccess::from([(LAPTOP, BTreeSet::from([80]))]))
+        );
+    }
+
+    #[test]
+    fn a_typed_port_for_a_guest_is_checked() {
+        let access = three_ports();
+        let draft = |text: &str| GuestDraft {
+            text: text.into(),
+            ..GuestDraft::new(SOFI, PC)
+        };
+        assert_eq!(draft("9000").port(&access), Ok(Some(at(PC, 9000))));
+        assert_eq!(draft("8080").port(&access), Ok(None), "already there");
+        assert_eq!(draft("").port(&access), Err(PortError::Empty));
+        assert_eq!(draft("0").port(&access), Err(PortError::OutOfRange));
+        let full = GuestAccess::from([(PC, (1..=MAX_PORTS_PER_DEVICE as u16).collect())]);
+        assert_eq!(draft("9000").port(&full), Err(PortError::TooMany));
+        assert_eq!(draft("5").port(&full), Ok(None));
+    }
+
+    #[test]
+    fn taking_a_port_says_what_goes_and_what_stays() {
+        let names = mockup().names();
+        let ask = |t: &Texts, access: &GuestAccess, at: GuestPort| {
+            port_removal(t, "Sofi", access, at, &|id| device_name(t, &names, id))
+        };
+        let access = three_ports();
+        let r = ask(&es(), &access, at(PC, MINECRAFT_PORT)).unwrap();
+        assert!(!r.last);
+        assert_eq!(
+            r.title,
+            "¿Quitar el acceso de Sofi al puerto 25565 en ArcadiaPC?"
+        );
+        assert_eq!(
+            r.body,
+            "En unos segundos deja de poder entrar por ese puerto. Conserva: puerto 8080 en \
+             ArcadiaPC, puerto 25575 en Arcadia_Laptop."
+        );
+        let r = ask(&en(), &access, at(LAPTOP, 25575)).unwrap();
+        assert_eq!(
+            r.title,
+            "Remove Sofi's access to port 25575 on Arcadia_Laptop?"
+        );
+        assert_eq!(
+            r.body,
+            "That port stops working for them within seconds. They keep: ports 8080, 25565 on \
+             ArcadiaPC."
+        );
+
+        // The last port: the device goes, with the removal's own words.
+        let one = GuestAccess::from([(PC, BTreeSet::from([MINECRAFT_PORT]))]);
+        let r = ask(&es(), &one, at(PC, MINECRAFT_PORT)).unwrap();
+        assert!(r.last);
+        assert_eq!(r.title, "¿Quitar a Sofi de tu red?");
+        assert_eq!(
+            r.body,
+            "El puerto 25565 en ArcadiaPC es el último que puede usar: para quitarlo hay que \
+             quitar su equipo de tu red. Su conexión se corta al momento y su código deja de \
+             servir."
+        );
+        assert!(!ask(&en(), &one, at(PC, MINECRAFT_PORT))
+            .unwrap()
+            .body
+            .contains('{'));
+        assert_eq!(ask(&es(), &one, at(PC, 8080)), None);
+    }
+
+    #[test]
+    fn an_open_question_closes_when_its_meaning_changes() {
+        let one = GuestAccess::from([(PC, BTreeSet::from([MINECRAFT_PORT]))]);
+        let normal = PortConfirm {
+            at: at(PC, MINECRAFT_PORT),
+            last: false,
+        };
+        let last = PortConfirm {
+            last: true,
+            ..normal
+        };
+        assert!(normal.holds(&three_ports()));
+        assert!(!normal.holds(&one), "it became the last port");
+        assert!(last.holds(&one));
+        assert!(!last.holds(&three_ports()), "another port was added");
+        assert!(!normal.holds(&GuestAccess::new()), "gone already");
+    }
+
+    #[test]
+    fn a_guests_access_is_read_from_the_peers() {
+        let snap = mockup();
+        assert_eq!(
+            snap.guest_access(DeviceId(9)),
+            Some(&GuestAccess::from([(PC, BTreeSet::from([MINECRAFT_PORT]))]))
+        );
+        assert_eq!(snap.guest_access(LAPTOP), None, "an owner device");
+        assert_eq!(snap.guest_access(DeviceId(99)), None);
     }
 
     #[test]
@@ -1035,6 +1462,7 @@ mod tests {
             (refused(ErrorCode::InviteUsed), Problem::InviteUsed),
             (refused(ErrorCode::LastOwner), Problem::LastOwner),
             (refused(ErrorCode::RemoveSelf), Problem::RemoveSelf),
+            (refused(ErrorCode::NotAGuest), Problem::NotAGuest),
             (refused(ErrorCode::Internal), Problem::Other),
             (refused(ErrorCode::Unknown), Problem::Other),
             (
@@ -1065,8 +1493,13 @@ mod tests {
             "invite_used",
             "last_owner",
             "remove_self",
+            "not_a_guest",
             "internal",
         ];
+        for problem in [Problem::LastPort, Problem::OldCoordinator] {
+            assert_ne!(problem.text(&en(), ""), problem.key());
+            assert_ne!(problem.text(&es(), ""), problem.text(&en(), ""));
+        }
         for (error, problem) in cases {
             assert_eq!(Problem::of(&error), problem, "{error}");
             for t in [en(), es()] {

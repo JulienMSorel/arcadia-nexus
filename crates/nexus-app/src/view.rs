@@ -616,6 +616,7 @@ mod tests {
             name: name.into(),
             virtual_ip: Ipv4Addr::new(100, 64, 0, id as u8),
             role,
+            reach: None,
             endpoint: Some(format!("203.0.113.{id}:41641").parse().unwrap()),
             path: handshake_ago
                 .filter(|a| *a < CONNECTED_WITHIN_SECS)
