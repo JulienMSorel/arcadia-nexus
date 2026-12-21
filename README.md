@@ -128,6 +128,19 @@ trying the Invites screen:
 the Minecraft screens:
 [section 6.8](docs/ONBOARDING.md#68-minecraft-screens-in-the-window-p2-06).
 
+## Shared folders
+
+In **Files** (your own devices only), "This computer shares" lists the
+folders this PC lets your other devices use. Pick a folder, give it a
+name and keep it read-only (recommended) or allow changes; deleted files
+go to a trash on this PC for 30 days. Invited people never see them.
+Windows asks for permission at each change, because only an administrator
+may decide what the PC shares; Windows folders, program folders, AppData
+and whole drives or user folders are refused. `service install` adds a
+Windows Firewall rule for this, open only inside the private network.
+Browsing another device's folders comes next. Details:
+[docs/ONBOARDING.md, section 6.10](docs/ONBOARDING.md#610-share-folders-from-the-window-p3-03).
+
 ## DuckDNS name and outside port check
 
 The coordinator keeps a DuckDNS name pointed at the PC's public IP
