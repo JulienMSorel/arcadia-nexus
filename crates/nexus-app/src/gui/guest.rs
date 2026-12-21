@@ -36,8 +36,9 @@ pub fn shown(app: &App) -> bool {
     model::guest_view_only(invites::file_role(app), invites::live_role(app))
 }
 
-/// The servers the guest may reach: from `status.json` (refreshed by the
-/// agent at every sync), else from the coordinator's last answer.
+/// The servers the guest may reach: from `status.json` (each peer's
+/// `reach`, refreshed by the agent at every sync), else from the
+/// coordinator's last answer.
 pub fn targets(app: &App) -> Vec<Target> {
     if matches!(invites::file_role(app), Some(Role::Guest { .. })) {
         if let Some(status) = &app.status {

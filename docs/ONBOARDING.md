@@ -622,8 +622,10 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   summary `ports_open`, `ports_total` (2) and `checked` (the oldest known
   check); `null` on guests and before the first answer, and the window
   hides it; files without `tcp`/`udp` still read) and per peer: id, name, virtual
-  IP, role (owner, or guest with ports, from an extra `/v1/peers` read
-  when roles are missing or older than 10 min), endpoint, `path`
+  IP, role (owner, or guest with ports) and `reach` (what this device
+  may use on it, P3-06), both from every sync (`KnownPeer`; `null` in
+  files from before P3-06; this device's own role comes from an extra
+  `/v1/peers` read when missing or older than 10 min), endpoint, `path`
   (`direct`/`relay` from the engine while the last handshake is under
   180 s old, else `null`), last handshake, bytes sent and received,
   `latency_ms` (`null`: not measured yet). The file is rewritten in place
@@ -656,9 +658,18 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   (for a friend with its ports per device, or for an own device) with
   the time left of its 24 h, updated live, and "Revoke"
   (`DELETE /v1/invites/{id}`); used, expired and revoked invites are
-  left out. "Invited people" lists guest devices with virtual IP and
-  their ports per owner device; "Remove" asks for confirmation in the
-  row, then calls `DELETE /v1/devices/{id}`. Right column, "New
+  left out. "Invited people" lists guest devices with virtual IP and,
+  per owner device, a chip for each of their ports ("no access" when
+  they have none there). Clicking a chip asks in the row to take away
+  only that port and says what the person keeps; "+ Other port" gives
+  one more (P3-06, `PUT /v1/devices/{id}/access`). The call replaces a
+  guest's whole access, so `invite_worker::change_port` reads the
+  guest's current ports right before it and changes just the one; a
+  guest or port that is gone only refreshes the lists. The last port on
+  every device cannot be taken away (the coordinator refuses an empty
+  access): the row says so and offers "Remove from network" instead.
+  "Remove" asks for confirmation in the row, then removes the whole
+  device (`DELETE /v1/devices/{id}`). Right column, "New
   invite": a friend (per owner device, this one first, port chips: a
   Minecraft 25565 chip, on for this device only, and "+ Other port";
   ports 1-65535, at most 32 per device as the coordinator allows, at
@@ -669,7 +680,8 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   when the invite stops being pending. The code lives only in memory:
   never logged, never written to disk (`Created`'s `Debug` hides it).
   Coordinator errors (`no_public_address` with the `address set`
-  command, `invalid_access`, `forbidden`, network, certificate,
+  command, `invalid_access`, `not_a_guest`, `forbidden`, network,
+  certificate, a coordinator older than 0.2.0 that cannot change ports,
   unknown device, used invite, last owner, ...) are en/es sentences,
   never raw codes. The window reads `device.toml` (id, secret) and
   `config.toml` (coordinator, fingerprint) from the data folder as the
@@ -696,8 +708,10 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   your guests" (`<host VIP>:25565`, "Copy"). "Who has access" lists the
   guest devices that may reach that port on the host (from the
   Invites lists, else `status.json`), each with "Remove access" behind a
-  confirmation in the row, which removes the guest device as Invites'
-  "Remove" does; "Your devices: full access" closes the list. "Invite to
+  confirmation in the row: only 25565 on the host goes and the row
+  lists what the person keeps; when it is their last port anywhere it
+  offers "Remove from network", which removes the device as Invites'
+  "Remove" does (P3-06); "Your devices: full access" closes the list. "Invite to
   play" opens Invites with a friend invite for the host on 25565.
 - **Guest view** (P2-06): on a guest device (role guest in
   `status.json`, or from the coordinator when the file has none) the
@@ -705,8 +719,10 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   Header: "Connected to <owner device>'s network · guest access" (the
   device name when only one owner device is reachable, else a neutral
   line), "Settings" (the normal Settings with "Back") and "Leave the
-  network". One server card per port the guest may reach (25565 first,
-  any other reachable port is pinged too): online/offline, players,
+  network". One server card per port the guest may reach (each peer's
+  `reach` in `status.json`, refreshed at every sync; without it, this
+  device's own role; 25565 first, any other reachable port is pinged
+  too): online/offline, players,
   MOTD, version ("use the same one in your Minecraft"), the address
   `<owner VIP>:<port>` large with "Copy address", "Playing now", or the
   offline reason and "Check now". Right column: "How to join"
@@ -777,9 +793,11 @@ Invites: time-left wording, port parsing (1-65535, digits only) and the
 Invited people rows on the mockup network in en and es, expiry, nav
 visibility, every coordinator error and file problem to its en/es text
 (no raw codes), reading the settings without rewriting an old config,
-an unreachable coordinator giving a network message, and the code never
-showing in `Debug`; for Minecraft: guest cards from status and peers
-(sorting, 25565 first, full reach), the guest-view decision, host
+an unreachable coordinator giving a network message, the code never
+showing in `Debug`, and a guest's access after removing or adding one
+port (others kept, last port, already gone, refused calls) with its
+confirmation texts; for Minecraft: guest cards from status and peers
+(sorting, 25565 first, full reach, `reach` over an older role), the guest-view decision, host
 candidates and choice, version with mod loader, MOTD, players and
 "+N more", every offline reason in en and es, who-has-access rows, and
 the pinger against a fake server and a closed port. Not covered by
@@ -1566,7 +1584,8 @@ running as in 6.2 or 6.4, coordinator `serve` running):
 
 1. Open `ArcadiaNexus.exe` with the Windows account that ran `join`.
    The nav shows "Invites"; open it. "Invited people" lists the guests
-   with their ports ("Minecraft on <PC>"), "Pending" any unused invite
+   with a chip per port next to each of your devices ("Minecraft ·
+   25565" on <PC>), "Pending" any unused invite
    with "expires in ..." (compare with `ArcadiaNexusCoord.exe invites`).
 2. "A friend": the PC has "Minecraft · 25565" ticked, the laptop
    unticked. Click "+ Other port" on the PC, type `70000`, "Add": a
@@ -1593,6 +1612,20 @@ running as in 6.2 or 6.4, coordinator `serve` running):
    "Invite" button. With another Windows account the screen says it
    cannot read this device's identity.
 9. Switch themes and language in Settings: the screen follows.
+10. **One port at a time** (P3-06; the coordinator must be this version
+    too). Claude checked this against a throwaway coordinator on
+    `127.0.0.1` in the three themes; untested: a real guest losing the
+    port. Take a test guest with "Minecraft · 25565" on the PC. "+ Other
+    port" on the PC's line, `25575`, "Add": a second chip (the port of
+    6.9, step 2, is a harmless one to try from the guest).
+11. Click the `25575` chip: "Remove <name>'s access to port 25575 on
+    <PC>?" and "They keep: Minecraft on <PC>". "Cancel" changes nothing;
+    "Remove" takes only that chip away. Within about 15 s the guest
+    fails `Test-NetConnection 100.64.0.1 -Port 25575` and still
+    reaches 25565.
+12. Click the last chip left: the row asks "Remove <name> from your
+    network?", says it is the last port they can use, and the button
+    is "Remove from network". "Cancel".
 
 ### 6.7 A friend installs with one exe (P2-05)
 
@@ -1699,9 +1732,14 @@ the PC (joined, service running, coordinator `serve` running):
    name is a chip in "Playing now" and the count is 1.
 3. "Copy": paste into Notepad: `<PC virtual IP>:25565`.
 4. "Who has access" lists every guest with 25565 on the PC
-   ("port 25565 on <PC>"), then "Your devices: full access". "Remove
-   access" on a test guest asks in the row; "Cancel" keeps it, "Remove
-   access" again removes it (it leaves Invites → "Invited people" too).
+   ("port 25565 on <PC>"), then "Your devices: full access". Give a
+   test guest a second port (6.6, step 10). "Remove access" on it asks
+   in the row, naming port 25565, the PC and what they keep; "Cancel"
+   keeps it, "Remove access" again takes only 25565 away: the guest
+   leaves this list, stays in Invites → "Invited people" with the
+   other port, and its window drops the 25565 card within about 15 s.
+   For a guest with nothing but 25565 the row offers "Remove from
+   network" instead.
 5. "Invite to play": Invites opens with "A friend", the PC's
    Minecraft 25565 ticked.
 6. On the laptop (an owner device) with the server only on the PC: its

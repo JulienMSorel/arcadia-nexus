@@ -5,7 +5,7 @@
 //! why a server is offline). `gui::guest` and `gui::minecraft` draw it;
 //! `mc_worker` pings the servers on a background thread.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use nexus_core::device::{DeviceId, Role};
@@ -13,7 +13,9 @@ use nexus_core::proto::{PeersResponse, Reach};
 use nexus_ports::{ModLoader, OfflineReason, PingReply, Players, ServerStatus};
 
 use crate::i18n::Texts;
-use crate::invites_view::{join_names, Snapshot};
+use crate::invites_view::{
+    device_name, join_names, port_removal, GuestPort, PortRemoval, Snapshot,
+};
 use crate::status::StatusFile;
 use crate::view::MINECRAFT_PORT;
 
@@ -83,23 +85,26 @@ fn sort_targets(targets: &mut [Target]) {
     });
 }
 
-/// The guest's servers from `status.json`: one per port its role gives it
-/// on each owner device it sees (every reachable port is asked; 25565 is
-/// the usual one). A device the guest does not see yet is left out (no
-/// address to show).
+/// The guest's servers from `status.json`: one per port it may reach on
+/// each owner device it sees (every reachable port is asked; 25565 is the
+/// usual one). Each peer's `reach` says the ports; a peer without it (a
+/// file from before P3-06), or with `all` (not a guest's answer), falls
+/// back to the ports this device's own role gives it there. A device the
+/// guest does not see yet is left out (no address to show).
 pub fn guest_targets_from_status(status: &StatusFile) -> Vec<Target> {
     let Some(Role::Guest { access }) = status.this_device.as_ref().and_then(|d| d.role.as_ref())
     else {
         return Vec::new();
     };
     let mut targets = Vec::new();
-    for (device, ports) in access {
-        let Some(peer) = status.peers.iter().find(|p| p.device_id == *device) else {
-            continue;
+    for peer in &status.peers {
+        let ports = match &peer.reach {
+            Some(Reach::Ports { ports }) => Some(ports),
+            Some(Reach::All) | None => access.get(&peer.device_id),
         };
-        for port in ports {
+        for port in ports.into_iter().flatten() {
             targets.push(Target {
-                device: *device,
+                device: peer.device_id,
                 device_name: peer.name.clone(),
                 virtual_ip: peer.virtual_ip,
                 port: *port,
@@ -307,6 +312,9 @@ pub struct AccessRow {
     pub name: String,
     /// "puerto 25565 en ArcadiaPC · jugando".
     pub detail: String,
+    /// What "Quitar acceso" asks: only this port on the host goes, or the
+    /// whole device when it is the guest's last port.
+    pub removal: PortRemoval,
 }
 
 /// Guest devices with their roles, from the coordinator's last answer
@@ -338,6 +346,17 @@ pub fn guests_from_status(status: &StatusFile) -> Vec<(DeviceId, String, Role)> 
         .collect()
 }
 
+/// Device names from `status.json` (this device and its peers), for the
+/// texts until the coordinator answered.
+pub fn names_from_status(status: &StatusFile) -> BTreeMap<DeviceId, String> {
+    status
+        .this_device
+        .iter()
+        .map(|d| (d.device_id, d.name.clone()))
+        .chain(status.peers.iter().map(|p| (p.device_id, p.name.clone())))
+        .collect()
+}
+
 /// Is `name` one of the players the server lists? Device names and
 /// Minecraft names are separate things, so this only marks a guest as
 /// "playing" when its device carries the same name (case and spaces
@@ -347,22 +366,28 @@ fn plays(name: &str, sample: &[String]) -> bool {
     !name.is_empty() && sample.iter().any(|s| s.trim().to_lowercase() == name)
 }
 
-/// The guests that may reach `port` on the `host` device, by name.
+/// The guests that may reach the host's port on the `host` device, by
+/// name. `names` are the devices' names, for what a guest keeps.
 pub fn access_rows(
     t: &Texts,
     guests: &[(DeviceId, String, Role)],
+    names: &BTreeMap<DeviceId, String>,
     host: &Target,
     sample: &[String],
 ) -> Vec<AccessRow> {
     let mut rows: Vec<AccessRow> = guests
         .iter()
-        .filter(|(_, _, role)| match role {
-            Role::Guest { access } => access
-                .get(&host.device)
-                .is_some_and(|ports| ports.contains(&host.port)),
-            Role::Owner => false,
-        })
-        .map(|(id, name, _)| {
+        .filter_map(|(id, name, role)| {
+            let Role::Guest { access } = role else {
+                return None;
+            };
+            let at = GuestPort {
+                guest: *id,
+                device: host.device,
+                port: host.port,
+            };
+            // None: this guest does not have the port.
+            let removal = port_removal(t, name, access, at, &|d| device_name(t, names, d))?;
             let mut detail = t.tf(
                 "minecraft.access.port_on",
                 &[
@@ -373,11 +398,12 @@ pub fn access_rows(
             if plays(name, sample) {
                 detail = format!("{detail} · {}", t.t("minecraft.access.playing"));
             }
-            AccessRow {
+            Some(AccessRow {
                 id: *id,
                 name: name.clone(),
                 detail,
-            }
+                removal,
+            })
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -531,6 +557,7 @@ mod tests {
             name: name.into(),
             virtual_ip: ip(id as u8),
             role,
+            reach: None,
             endpoint: None,
             path: None,
             last_handshake: None,
@@ -667,6 +694,40 @@ mod tests {
     }
 
     #[test]
+    fn a_peers_reach_wins_over_this_devices_older_role() {
+        let addresses = |s: &StatusFile| -> Vec<String> {
+            guest_targets_from_status(s)
+                .iter()
+                .map(Target::address)
+                .collect()
+        };
+        let ports = |list: &[u16]| {
+            Some(Reach::Ports {
+                ports: list.iter().copied().collect(),
+            })
+        };
+        // The role still says 25565 on the PC only; the last sync says
+        // 25575 there and 8080 on the laptop.
+        let mut s = guest_status();
+        s.peers[0].reach = ports(&[25575]);
+        s.peers.push(entry(2, "Arcadia_Laptop", Some(Role::Owner)));
+        s.peers[1].reach = ports(&[8080]);
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25575"]);
+
+        // Per peer: one without reach (an old file) falls back to the role,
+        // and so does "all", which no guest is told.
+        s.peers[0].reach = None;
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25565"]);
+        s.peers[0].reach = Some(Reach::All);
+        assert_eq!(addresses(&s), ["100.64.0.2:8080", "100.64.0.1:25565"]);
+
+        // Nothing reachable: no card, whatever the role said.
+        s.peers[0].reach = ports(&[]);
+        s.peers[1].reach = ports(&[]);
+        assert!(addresses(&s).is_empty());
+    }
+
+    #[test]
     fn the_live_peer_list_gives_the_same_cards() {
         let record = |id: u64, name: &str, role: Role| DeviceRecord {
             device_id: DeviceId(id),
@@ -733,20 +794,65 @@ mod tests {
         let s = owner_status();
         let host = owner_candidates(&s)[0].clone();
         let t = es();
-        let rows = access_rows(&t, &guests_from_status(&s), &host, &["sofi".into()]);
+        let rows = access_rows(
+            &t,
+            &guests_from_status(&s),
+            &names_from_status(&s),
+            &host,
+            &["sofi".into()],
+        );
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["Pablo", "Sofi"], "Tomi has Minecraft on the laptop");
         assert_eq!(rows[0].detail, "puerto 25565 en ArcadiaPC");
         assert_eq!(rows[1].detail, "puerto 25565 en ArcadiaPC · jugando");
         assert_eq!(rows[0].id, DeviceId(9));
         assert_eq!(
-            access_rows(&en(), &guests_from_status(&s), &host, &[])[1].detail,
+            access_rows(
+                &en(),
+                &guests_from_status(&s),
+                &names_from_status(&s),
+                &host,
+                &[]
+            )[1]
+            .detail,
             "port 25565 on ArcadiaPC"
+        );
+
+        // "Quitar acceso": Pablo has nothing else, so his device would go;
+        // Sofi keeps her port on the laptop.
+        assert!(rows[0].removal.last);
+        assert_eq!(rows[0].removal.title, "¿Quitar a Pablo de tu red?");
+        assert!(!rows[1].removal.last);
+        assert_eq!(
+            rows[1].removal.at,
+            GuestPort {
+                guest: DeviceId(10),
+                device: PC,
+                port: MINECRAFT_PORT
+            }
+        );
+        assert_eq!(
+            rows[1].removal.title,
+            "¿Quitar el acceso de Sofi al puerto 25565 en ArcadiaPC?"
+        );
+        assert!(
+            rows[1]
+                .removal
+                .body
+                .contains("puerto 8080 en Arcadia_Laptop"),
+            "{}",
+            rows[1].removal.body
         );
 
         // The laptop hosting: only Tomi.
         let laptop = owner_candidates(&s)[1].clone();
-        let rows = access_rows(&t, &guests_from_status(&s), &laptop, &[]);
+        let rows = access_rows(
+            &t,
+            &guests_from_status(&s),
+            &names_from_status(&s),
+            &laptop,
+            &[],
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Tomi");
         assert_eq!(rows[0].detail, "puerto 25565 en Arcadia_Laptop");
@@ -780,7 +886,8 @@ mod tests {
         let guests = guests_from_snapshot(&snap);
         assert_eq!(guests.len(), 1);
         let host = owner_candidates(&owner_status())[0].clone();
-        assert_eq!(access_rows(&es(), &guests, &host, &[])[0].name, "Pablo");
+        let rows = access_rows(&es(), &guests, &snap.names(), &host, &[]);
+        assert_eq!(rows[0].name, "Pablo");
     }
 
     #[test]

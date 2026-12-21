@@ -97,23 +97,23 @@ and [section 6.7](docs/ONBOARDING.md#67-a-friend-installs-with-one-exe-p2-05).
 ## Window, tray icon and service
 
 `ArcadiaNexus.exe` with no arguments opens the window on a PC that has
-joined (`ArcadiaNexus.exe window` always does): your devices and
-guests with their virtual IP, path (direct or relay) and latency or last
-seen, a detail panel with "Copy IP", and Settings with three themes
-(Oro arcano, Grafito, Claro) and the language, remembered for your
-Windows user. On your own devices, Invites lists pending invites (with
-the time left and "Revoke") and invited people ("Remove"), and makes a
-new code for a friend (only the ports you tick, Minecraft 25565 ready)
-or for another device of yours, with "Copy code"; the code is shown
-only there, once. Minecraft (own devices) finds your server on 25565
-on this PC or another of your devices and shows whether it is online,
-the version (with NeoForge/Forge), MOTD, who is playing, the address
-for your guests with "Copy", who has access ("Remove access") and
+joined (`ArcadiaNexus.exe window` always does): your devices and guests
+with their virtual IP, path (direct or relay) and latency or last seen, a
+detail panel with "Copy IP", and Settings with three themes (Oro arcano,
+Grafito, Claro) and the language, remembered for your Windows user. On
+your own devices, Invites lists pending invites (with the time left and
+"Revoke") and invited people with their ports (add or remove one at a
+time, or "Remove" the person), and makes a new code for a friend (only
+the ports you tick, Minecraft 25565 ready) or for another device of
+yours, with "Copy code"; the code is shown only there, once. Minecraft
+(own devices) finds your server on 25565 on this PC or another of your
+devices and shows whether it is online, the version (with
+NeoForge/Forge), MOTD, who is playing, the address for your guests with
+"Copy", who has access ("Remove access" closes only that port) and
 "Invite to play". A friend's device shows only a simple view: one card
-per server they may reach with its status and address, how to join
-from Minecraft, Settings and "Leave the network". Closing the window
-hides it to the tray icon. The network
-itself runs as a Windows service:
+per server they may reach with its status and address, how to join from
+Minecraft, Settings and "Leave the network". Closing the window hides it
+to the tray icon. The network itself runs as a Windows service:
 
 ```
 ArcadiaNexus.exe service install   # administrator, after join
