@@ -19,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus_core::device::{DeviceId, Role};
+use nexus_core::device::{DeviceId, GuestAccess, Role};
 use nexus_core::identity::PublicKey;
 use nexus_core::invite::InviteCode;
 use nexus_core::proto::{self, ErrorCode};
@@ -467,6 +467,29 @@ impl CoordClient {
     pub fn remove_device(&self, secret: &Secret, id: DeviceId) -> Result<(), CoordError> {
         self.call("DELETE", &proto::path::device(id), Some(secret), None)
             .map(|_| ())
+    }
+
+    /// Replaces the ports guest device `id` may reach, per owner device
+    /// (`PUT /v1/devices/{id}/access`, owner devices only: a guest gets
+    /// `forbidden`). Every device picks it up at its next sync. Refused
+    /// with `not_found` (no such device), `not_a_guest` (an owner device)
+    /// or `invalid_access` (no port at all, port 0, more than 32 on one
+    /// device, an unknown or guest device in `access`).
+    pub fn set_guest_access(
+        &self,
+        secret: &Secret,
+        id: DeviceId,
+        access: &GuestAccess,
+    ) -> Result<(), CoordError> {
+        let body = proto::SetAccessRequest::new(access.clone());
+        let json = serde_json::to_vec(&body).map_err(|e| CoordError::BadResponse(e.to_string()))?;
+        self.call(
+            "PUT",
+            &proto::path::device_access(id),
+            Some(secret),
+            Some(&json),
+        )
+        .map(|_| ())
     }
 
     /// This device's address as the coordinator sees it.
@@ -993,6 +1016,36 @@ mod tests {
             assert_eq!(
                 refused(client.remove_device(&friend.secret, pc.device_id)),
                 ErrorCode::Forbidden
+            );
+            let more = GuestAccess::from([(pc.device_id, [25565, 25575].into())]);
+            assert_eq!(
+                refused(client.set_guest_access(&friend.secret, friend.device_id, &more)),
+                ErrorCode::Forbidden
+            );
+
+            // Changing the friend's ports: its next peers answer shows
+            // them; owner devices, unknown ids and no ports are refused.
+            client
+                .set_guest_access(&pc.secret, friend.device_id, &more)
+                .unwrap();
+            let answer = client.peers(&friend.secret).unwrap();
+            assert_eq!(
+                answer.peers[0].reach,
+                proto::Reach::Ports {
+                    ports: [25565, 25575].into()
+                }
+            );
+            assert_eq!(
+                refused(client.set_guest_access(&pc.secret, pc.device_id, &more)),
+                ErrorCode::NotAGuest
+            );
+            assert_eq!(
+                refused(client.set_guest_access(&pc.secret, DeviceId(99), &more)),
+                ErrorCode::NotFound
+            );
+            assert_eq!(
+                refused(client.set_guest_access(&pc.secret, friend.device_id, &GuestAccess::new())),
+                ErrorCode::InvalidAccess
             );
 
             // Removing: not oneself; the friend goes and its secret dies.

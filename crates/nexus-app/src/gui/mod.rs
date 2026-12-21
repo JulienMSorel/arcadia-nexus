@@ -362,10 +362,7 @@ impl eframe::App for App {
             // Uninstalled: exit, so the exe can be deleted.
             self.quit();
         }
-        if self
-            .status_read
-            .map_or(true, |t| t.elapsed() >= STATUS_EVERY)
-        {
+        if self.status_read.is_none_or(|t| t.elapsed() >= STATUS_EVERY) {
             self.read_status();
             self.tray_line = view::tray_status(&self.texts, self.status.as_ref(), unix_now());
         }

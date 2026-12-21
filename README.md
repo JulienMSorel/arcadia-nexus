@@ -52,11 +52,16 @@ ArcadiaNexusCoord.exe invite --role guest --device 1 --ports 25565
 ArcadiaNexusCoord.exe invites                 # pending, and used/expired/revoked last week
 ArcadiaNexusCoord.exe invites revoke 3
 ArcadiaNexusCoord.exe devices remove 4        # it can no longer connect
+ArcadiaNexusCoord.exe devices access 4 --device 1 --ports 25565,25575   # a guest's new ports
 ArcadiaNexusCoord.exe address set example.duckdns.org:8443   # only without DuckDNS
 ```
 
-The same is available to your own devices over the coordinator API and
-in the window's Invites screen (below).
+`devices access` replaces the ports a guest may reach on each of your
+devices (`--device`/`--ports` pairs as in a guest invite); every device
+applies it at its next sync, within about 15 seconds.
+The same is available to your own devices over the coordinator API
+(`PUT /v1/devices/{id}/access` for the ports) and in the window's
+Invites screen (below).
 Details: [docs/ONBOARDING.md, section 4](docs/ONBOARDING.md#4-invites-and-trust).
 
 The device's private key and secret stay in

@@ -3,11 +3,14 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+# Bump for every build handed to friends: the installer offers an update
+# only when the downloaded exe is newer (docs/ONBOARDING.md, "Release
+# versions").
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/JulienMSorel/arcadia-nexus"
-rust-version = "1.80"
+rust-version = "1.89"
 
 [workspace.dependencies]
 nexus-core = { path = "crates/nexus-core" }

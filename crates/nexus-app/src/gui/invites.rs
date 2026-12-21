@@ -245,7 +245,7 @@ pub fn tick(app: &mut App) {
     let inv = &mut app.invites;
     let due = inv
         .last_refresh
-        .map_or(true, |t| t.elapsed() >= REFRESH_EVERY);
+        .is_none_or(|t| t.elapsed() >= REFRESH_EVERY);
     let wanted = (lists_shown && (!inv.was_open || due)) || (!inv.probed && role_unknown);
     // Every job ends with fresh lists, so never stack refreshes.
     if wanted && inv.in_flight.is_empty() {

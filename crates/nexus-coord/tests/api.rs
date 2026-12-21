@@ -679,6 +679,89 @@ fn invite_and_devices_commands() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("No existe la invitación 99"), "{stderr}");
 
+    // `devices access`: the guest's ports are replaced; the store (and so
+    // the next peers answer) has them.
+    let (code, stdout, stderr) = run_coord(
+        dir.path(),
+        &[
+            "devices",
+            "access",
+            &friend_id,
+            "--device",
+            "1",
+            "--ports",
+            "25565,25575",
+            "--lang",
+            "en",
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Friend (device #2) may now reach only:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("PC #1 (100.64.0.1), ports 25565,25575"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("next sync"), "{stdout}");
+    let me = Store::open(&db)
+        .unwrap()
+        .authenticate(&friend.secret)
+        .unwrap()
+        .unwrap();
+    assert_eq!(me.role, Role::guest([(DeviceId(1), [25565, 25575])]));
+    let (_, stdout, _) = run_coord(
+        dir.path(),
+        &[
+            "devices", "access", &friend_id, "--device", "1", "--ports", "25565", "--lang", "es",
+        ],
+    );
+    assert!(stdout.contains("ahora solo puede acceder a"), "{stdout}");
+    // Refused, with nothing changed: an owner device as target, unknown
+    // ids, a guest device in the access, no device at all.
+    let refusals: [(&[&str], &str); 5] = [
+        (
+            &[
+                "devices", "access", "1", "--device", "1", "--ports", "80", "--lang", "en",
+            ],
+            "Device 1 (PC) is one of your own devices",
+        ),
+        (
+            &[
+                "devices", "access", "99", "--device", "1", "--ports", "80", "--lang", "en",
+            ],
+            "There is no device 99",
+        ),
+        (
+            &[
+                "devices", "access", "2", "--device", "99", "--ports", "80", "--lang", "es",
+            ],
+            "No existe el equipo 99",
+        ),
+        (
+            &[
+                "devices", "access", "2", "--device", "2", "--ports", "80", "--lang", "en",
+            ],
+            "(Friend) is a guest",
+        ),
+        (
+            &["devices", "access", "2", "--lang", "en"],
+            "--device 1 --ports 25565",
+        ),
+    ];
+    for (args, text) in refusals {
+        let (code, _, stderr) = run_coord(dir.path(), args);
+        assert_ne!(code, Some(0), "{args:?}");
+        assert!(stderr.contains(text), "{args:?}: {stderr}");
+    }
+    let me = Store::open(&db)
+        .unwrap()
+        .authenticate(&friend.secret)
+        .unwrap()
+        .unwrap();
+    assert_eq!(me.role, Role::guest([(DeviceId(1), [25565])]));
+
     // `devices remove`: the guest goes; the last owner device stays.
     let (code, stdout, stderr) = run_coord(
         dir.path(),

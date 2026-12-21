@@ -95,7 +95,7 @@ impl Schedule {
     }
 
     pub fn is_due(&self, now: i64) -> bool {
-        self.next.map_or(true, |n| now >= n)
+        self.next.is_none_or(|n| now >= n)
     }
 
     /// Wait after `failures` failed runs in a row.

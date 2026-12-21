@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 
-use nexus_core::device::Role;
+use nexus_core::device::{GuestAccess, Role};
 use nexus_core::proto::ErrorCode;
 
 /// Longest device name accepted, in characters.
@@ -63,9 +63,17 @@ pub fn canonical_addr(addr: SocketAddr) -> SocketAddr {
 /// device. Whether the devices exist and are owner devices is checked
 /// by the store.
 pub fn check_invite_role(role: &Role) -> Result<(), ErrorCode> {
-    let Role::Guest { access } = role else {
-        return Ok(());
-    };
+    match role {
+        Role::Owner => Ok(()),
+        Role::Guest { access } => check_guest_access(access),
+    }
+}
+
+/// Checks a guest's ports per owner device (a guest invite, or
+/// `PUT /v1/devices/{id}/access`): at least one port overall, no port 0,
+/// at most [`MAX_GUEST_PORTS`] per owner device. Whether the devices exist
+/// and are owner devices is checked by the store.
+pub fn check_guest_access(access: &GuestAccess) -> Result<(), ErrorCode> {
     let ports_ok = access
         .values()
         .all(|p| p.len() <= MAX_GUEST_PORTS && !p.contains(&0));
@@ -153,7 +161,13 @@ mod tests {
                 Err(ErrorCode::InvalidAccess),
                 "{bad:?}"
             );
+            if let Role::Guest { access } = &bad {
+                assert_eq!(check_guest_access(access), Err(ErrorCode::InvalidAccess));
+            }
         }
+        // An empty entry next to one with ports is fine.
+        let mixed = GuestAccess::from([(pc, BTreeSet::new()), (DeviceId(2), [25565].into())]);
+        assert_eq!(check_guest_access(&mixed), Ok(()));
     }
 
     #[test]
