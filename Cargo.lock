@@ -2214,6 +2214,7 @@ version = "0.2.0"
 dependencies = [
  "eframe",
  "nexus-core",
+ "nexus-files",
  "nexus-net",
  "nexus-ports",
  "serde",
@@ -2223,6 +2224,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tray-icon",
+ "windows",
  "windows-service",
  "windows-sys 0.61.2",
 ]

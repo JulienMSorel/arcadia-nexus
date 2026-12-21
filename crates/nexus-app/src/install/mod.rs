@@ -665,6 +665,11 @@ pub enum Step {
     InstallService {
         exe: PathBuf,
     },
+    /// The Windows Firewall rule for shared folders, when the service was
+    /// installed by a version without it (`service install` adds it too).
+    AllowFiles {
+        exe: PathBuf,
+    },
     StartService {
         exe: PathBuf,
     },
@@ -681,7 +686,9 @@ impl Step {
             Step::Join => Stage::Joining,
             Step::StopService | Step::CopyExe { .. } => Stage::Copying,
             Step::ExtractWintun { .. } | Step::CopyWintun { .. } => Stage::Wintun,
-            Step::InstallService { .. } | Step::StartService { .. } => Stage::Service,
+            Step::InstallService { .. } | Step::AllowFiles { .. } | Step::StartService { .. } => {
+                Stage::Service
+            }
             Step::Shortcut { .. } => Stage::Shortcut,
         }
     }
@@ -737,6 +744,10 @@ pub fn install_plan(f: &InstallFacts) -> Result<Vec<Step>, PlanError> {
         steps.push(Step::InstallService {
             exe: f.paths.exe.clone(),
         });
+    } else {
+        steps.push(Step::AllowFiles {
+            exe: f.paths.exe.clone(),
+        });
     }
     steps.push(Step::StartService {
         exe: f.paths.exe.clone(),
@@ -763,8 +774,9 @@ pub struct UninstallFacts {
 /// One thing the uninstall does, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UninstallStep {
-    /// Stop and delete the service (the wintun adapter goes away with the
-    /// service's process; nexus-net has no separate "remove adapter").
+    /// Stop and delete the service, and remove its firewall rule (the
+    /// wintun adapter goes away with the service's process; nexus-net has
+    /// no separate "remove adapter").
     RemoveService,
     /// Delete a file if it exists (retried; else at the next restart).
     DeleteFile(PathBuf),

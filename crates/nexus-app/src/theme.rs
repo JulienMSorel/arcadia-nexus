@@ -410,6 +410,16 @@ impl Theme {
             ("guest note", self.text_muted, self.note_bg()),
             ("guest note highlight", self.text, self.note_bg()),
             ("remove access button", self.danger, self.surface),
+            // The Files screen (P3-03).
+            ("tab not active", self.text_muted, self.title_bar),
+            ("tab active", self.text, self.raised),
+            ("tab active (Claro)", self.text, self.surface),
+            ("field hint", self.text_muted, self.title_bar),
+            ("read and write badge", self.accent_text, self.surface),
+            ("recommended", self.accent_text, self.selected),
+            ("recommended, hovered card", self.accent_text, self.raised),
+            ("stop sharing button", self.danger, self.raised),
+            ("button that is off", self.text_muted, self.raised),
         ]
     }
 }

@@ -9,6 +9,8 @@
 //! - No arguments on a PC without a device: the "Join a network" window
 //!   that installs the app for a friend; `install-elevated` and
 //!   `uninstall-elevated` are its elevated steps ([`install`], P2-05).
+//! - `shares add|set|remove|repair`: the elevated helper that changes which
+//!   folders this PC shares ([`files`], P3-03).
 //!
 //! Pure modules: [`cli`], [`i18n`], [`console`], [`theme`], [`status`],
 //! [`view`], the text side of [`store`] and [`service`]. This file is the
@@ -16,6 +18,7 @@
 
 mod cli;
 mod console;
+mod files;
 mod fonts;
 mod gui;
 mod i18n;
@@ -57,6 +60,11 @@ fn main() -> ExitCode {
     // The friend installer's elevated steps (started by the app itself).
     if let Some(internal) = install::parse_internal(&args) {
         return install::exec::run_internal(&env, internal);
+    }
+
+    // The shared folders' elevated helper (started by the window, P3-03).
+    if let Some(change) = files::helper::parse(&args) {
+        return files::helper::run(change);
     }
 
     let command = match cli::parse(&args) {
@@ -458,6 +466,20 @@ fn run_agent(t: &Texts, lang: Lang, data: &DataDir, out: Output) -> Result<(), F
 
     let state = data.load_peers();
     let cached = state.known();
+    let me = nexus_core::proto::DeviceRecord {
+        device_id: identity.device_id,
+        name: config.device_name.clone(),
+        public_key: identity.private_key.public_key(),
+        virtual_ip: identity.virtual_ip,
+        role: nexus_core::device::Role::Owner,
+        endpoint: None,
+        endpoint_updated: None,
+    };
+    // Until the first sync the file service goes by the cached roles, and
+    // only if no other user of this PC could have written them.
+    let guard = files::acl::Guard::system();
+    let cache_trusted = files::acl::disk::read_trusted(&data.peers_path(), &guard).is_ok();
+    let first = file_peers(&me, None, if cache_trusted { &cached } else { &[] });
     if !cached.is_empty() {
         out.line(&t.tf("agent.run.cached", &[("count", &cached.len().to_string())]));
     }
@@ -494,14 +516,55 @@ fn run_agent(t: &Texts, lang: Lang, data: &DataDir, out: Output) -> Result<(), F
         data: data.clone(),
         config_path: data.config_path(),
         out,
+        me,
+        files: None,
+        last_file_line: None,
     };
     shared.save_status();
     let shared = Arc::new(Mutex::new(shared));
+    start_files(&shared, data, first);
     let notify: nexus_net::Notify = Arc::new(move |notice: Notice| {
         let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
         s.handle(notice);
     });
     nexus_net::run_agent(agent, notify).map_err(|e| console::tunnel_error(t, &e))
+}
+
+/// Who this device is to the file service, and who may call it.
+fn file_peers(
+    me: &nexus_core::proto::DeviceRecord,
+    said: Option<&nexus_core::device::Role>,
+    peers: &[nexus_net::KnownPeer],
+) -> files::service::Message {
+    let owner = files::service::is_owner(said, peers);
+    files::service::Message::Peers {
+        owner,
+        callers: files::service::callers(me, owner, peers),
+    }
+}
+
+/// Starts the file service's thread (P3-03). It opens its port once the
+/// adapter is up, and never stops the agent.
+fn start_files(shared: &Arc<Mutex<Shared>>, data: &DataDir, first: files::service::Message) {
+    use files::service::Report;
+    let weak = Arc::downgrade(shared);
+    let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let options = files::service::Options::for_agent(data.path.clone(), s.me.virtual_ip);
+    let sender = files::service::spawn(
+        options,
+        Arc::new(move |report| {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            let mut s = shared.lock().unwrap_or_else(|p| p.into_inner());
+            match report {
+                Report::State(state) => s.files_state(state),
+                Report::Event(event) => s.files_event(&event),
+            }
+        }),
+    );
+    let _ = sender.send(first);
+    s.files = Some(sender);
 }
 
 /// What the running agent's notices update: the output, `peers.json` and
@@ -517,12 +580,48 @@ struct Shared {
     data: DataDir,
     config_path: PathBuf,
     out: Output,
+    me: nexus_core::proto::DeviceRecord,
+    /// To the file service's thread.
+    files: Option<std::sync::mpsc::Sender<files::service::Message>>,
+    /// The last line about a call, and when: a device that keeps trying
+    /// does not fill the log.
+    last_file_line: Option<(String, u64)>,
 }
 
 impl Shared {
+    fn tell_files(&self, message: files::service::Message) {
+        if let Some(files) = &self.files {
+            let _ = files.send(message);
+        }
+    }
+
+    fn files_state(&mut self, state: files::state::FilesState) {
+        for line in files::service::state_lines(&self.texts, self.tracker.files(), &state) {
+            self.out.line(&line);
+        }
+        self.tracker.set_files(state);
+        self.save_status();
+    }
+
+    fn files_event(&mut self, event: &nexus_files::ServerEvent) {
+        let Some(line) = files::service::event_line(&self.texts, event) else {
+            return;
+        };
+        let now = unix_now();
+        let repeated = self
+            .last_file_line
+            .as_ref()
+            .is_some_and(|(last, at)| *last == line && now.saturating_sub(*at) < 60);
+        if !repeated {
+            self.out.line(&line);
+            self.last_file_line = Some((line, now));
+        }
+    }
+
     fn handle(&mut self, notice: Notice) {
         let now = unix_now();
         match &notice {
+            Notice::AdapterUp { .. } => self.tell_files(files::service::Message::AdapterUp),
             Notice::Agent(AgentEvent::PeersSynced(peers)) => {
                 self.names = peers
                     .iter()
@@ -532,6 +631,7 @@ impl Shared {
                 self.save_peers();
                 self.tracker.synced(peers, now);
                 self.fetch_roles(now);
+                self.tell_files(file_peers(&self.me, self.tracker.own_role(), peers));
                 self.save_status();
             }
             Notice::Agent(AgentEvent::Server(server)) => {
