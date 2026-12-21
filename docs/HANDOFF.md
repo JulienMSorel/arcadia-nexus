@@ -1,4 +1,4 @@
-# Handoff: where the project stands (2026-12-20)
+# Handoff: where the project stands (2026-12-21)
 
 Read this before starting any work, and update it when you finish one.
 
@@ -177,9 +177,30 @@ Read this before starting any work, and update it when you finish one.
   - Workspace version 0.2.0; bump it for every build handed to friends
     (ONBOARDING, "Release versions").
   - **Untested:** ONBOARDING 6.9 (real adapter, service, two machines).
-- P3-06 (in progress) uses that API in the window and puts each peer's
-  reach in `status.json`. Not planned yet: an owner person name for the
-  guest header (P2-06).
+- **P3-01 merged** (PR #31, 2026-12-20): `nexus_core::files` and the
+  `nexus-files` server, TCP 41642 on the virtual IP, owner devices only.
+  Protocol table in ONBOARDING.
+  - Deleted items go to an app trash per share in the agent data folder,
+    kept 30 days. The agent data folder and the trash are never served.
+  - Nothing starts the server until P3-03. Not tested: the real tunnel,
+    running as SYSTEM, multi-GB files, OneDrive folders.
+- **P3-06 merged** (PR #32, 2026-12-21): one guest port at a time can be
+  taken away (Minecraft and Invites screens) or given (Invites). The last
+  port is never removed alone: the window offers to remove the device.
+  `status.json` carries each peer's reach.
+  - Known: `PUT .../access` replaces the whole access without a version
+    check, so two owner devices changing the same guest at almost the same
+    moment can lose one change.
+  - Small open points: with the coordinator down, Invites shows the network
+    notice twice; the guest view calls every port a Minecraft server.
+  - **Untested:** ONBOARDING 6.6 and 6.8 with a real guest.
+- In progress: P3-02 (file client) and P3-03 (service and "Este equipo
+  comparte"). Every change of the shares asks for administrator rights,
+  because the service serves files as SYSTEM.
+- Tests: never wait for a UDP datagram with a short `set_read_timeout` on
+  Windows; one that arrives as the receive times out is lost (measured: 11
+  of 12,000 with 20 ms). Use `recv_within` in `nexus-net/tests/common`.
+- Not planned yet: an owner person name for the guest header (P2-06).
 
 ## 2. Decisions (grill, 2026-12-04)
 

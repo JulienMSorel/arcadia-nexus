@@ -1,14 +1,41 @@
 //! Helpers shared by the end-to-end tests: the real coordinator on
-//! 127.0.0.1 with a temporary data folder, and a ping packet.
+//! 127.0.0.1 with a temporary data folder, a ping packet, and a UDP
+//! receive with a time limit.
 
 // Each test file uses a different part of this module.
 #![allow(dead_code)]
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use nexus_coord::store::Store;
 use nexus_coord::{cli, server, tls};
+
+/// One datagram from `socket` (in non-blocking mode), or `None` after
+/// `wait`. Not `set_read_timeout`: on Windows a datagram that arrives just
+/// as a receive times out is lost, about 1 in 1000 with a 20 ms timeout,
+/// and the tests send many packets only once. The real tunnel's receive
+/// has no timeout.
+pub fn recv_within(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+    wait: Duration,
+) -> Option<(usize, SocketAddr)> {
+    let start = Instant::now();
+    loop {
+        // An error other than "nothing yet" is a port-unreachable from an
+        // earlier send: nothing to read either.
+        if let Ok(received) = socket.recv_from(buf) {
+            return Some(received);
+        }
+        if start.elapsed() >= wait {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 pub struct Coordinator {
     pub addr: SocketAddr,
