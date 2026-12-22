@@ -115,8 +115,8 @@ fn strangers<'a>(
 }
 
 /// Drops the queue on a thread of its own: it may take 3 seconds. The
-/// answer comes when it is done.
-fn drop_aside(manager: TransferManager) -> Receiver<()> {
+/// answer comes when it is done, and wakes the app.
+fn drop_aside(manager: TransferManager, wake: Arc<dyn Fn() + Send + Sync>) -> Receiver<()> {
     let (tx, rx) = channel();
     // If no thread starts, the closure is dropped here, and the queue with
     // it.
@@ -125,6 +125,7 @@ fn drop_aside(manager: TransferManager) -> Receiver<()> {
         .spawn(move || {
             drop(manager);
             let _ = tx.send(());
+            wake();
         });
     rx
 }
@@ -385,7 +386,8 @@ impl Queue {
     pub fn stop(&mut self) -> Option<Receiver<()>> {
         self.tracks.clear();
         self.items.clear();
-        self.manager.take().map(|(_, m)| drop_aside(m))
+        let wake = self.wake.clone();
+        self.manager.take().map(|(_, m)| drop_aside(m, wake))
     }
 }
 

@@ -620,6 +620,28 @@ fn a_folder_is_downloaded_and_the_same_answer_goes_to_the_others() {
 }
 
 #[test]
+fn quitting_in_the_middle_of_a_download_leaves_no_partial() {
+    let mut rig = Rig::new();
+    let big = fs::File::create(rig.rw.join("grande.bin")).unwrap();
+    big.set_len(3 << 30).unwrap();
+    rig.open("rw", "");
+    rig.choose(&["grande.bin"]);
+    let chosen = rig.ex.chosen().unwrap();
+    let into = rig.local.clone();
+    rig.ex.download_to(&rig.t, &chosen, &into);
+    rig.until("some bytes", |ex| {
+        ex.queue.items().iter().any(|i| i.view.done > 0)
+    });
+    assert_eq!(fs::read_dir(&rig.local).unwrap().count(), 1);
+    let began = Instant::now();
+    let ended = rig.ex.queue.stop().unwrap();
+    // The window does not wait for it.
+    assert!(began.elapsed() < Duration::from_millis(500));
+    ended.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(fs::read_dir(&rig.local).unwrap().count(), 0);
+}
+
+#[test]
 fn closing_forgets_everything() {
     let mut rig = Rig::new();
     rig.open("rw", "");
