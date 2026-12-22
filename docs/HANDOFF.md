@@ -1,4 +1,4 @@
-# Handoff: where the project stands (2026-12-21)
+# Handoff: where the project stands (2026-12-22)
 
 Read this before starting any work, and update it when you finish one.
 
@@ -194,9 +194,32 @@ Read this before starting any work, and update it when you finish one.
   - Small open points: with the coordinator down, Invites shows the network
     notice twice; the guest view calls every port a Minecraft server.
   - **Untested:** ONBOARDING 6.6 and 6.8 with a real guest.
-- In progress: P3-02 (file client) and P3-03 (service and "Este equipo
-  comparte"). Every change of the shares asks for administrator rights,
-  because the service serves files as SYSTEM.
+- **P3-03 merged** (PR #34, 2026-12-21): the file server runs inside the
+  agent (owner devices only) and the window has "Files" > "This device
+  shares".
+  - The service serves files as SYSTEM, so only an administrator may write
+    `shares.toml`: the agent data folder is locked down, the service
+    refuses a file anybody else could have written, and each change goes
+    through an elevated helper (`ArcadiaNexus.exe shares ...`, one Windows
+    prompt).
+  - Windows blocks incoming TCP and never asks for a service, so
+    `service install` adds a firewall rule (TCP 41642, virtual range only).
+    **A service installed before this needs `service uninstall`,
+    `service install` and `service start` once.**
+  - With the data folder locked, `join` needs an administrator terminal.
+  - Known: a shared folder swapped for a junction is noticed within about
+    2 s (system folders stay blocked meanwhile). Possible follow-up in
+    `nexus-files`: refuse a share whose real path changed.
+  - **Untested:** ONBOARDING 6.10 (permission prompt, real ProgramData and
+    firewall, folder picker, the port over the tunnel).
+- **P3-02 merged** (PR #35, 2026-12-22): `FileClient` and the transfer
+  queue `TransferManager` in `nexus-files` (ONBOARDING has the API).
+  - A replaced file does not go to the trash, so the app must ask first.
+  - The queue is lost when the app closes: uploads go on from the server's
+    partial when added again, downloads start over. Possible follow-up:
+    keep the queue on disk.
+  - **Untested:** a real tunnel or relay, files of several GB, a full disk.
+- In progress: P3-04 (explorer screen), the last task of phase 3.
 - Tests: never wait for a UDP datagram with a short `set_read_timeout` on
   Windows; one that arrives as the receive times out is lost (measured: 11
   of 12,000 with 20 ms). Use `recv_within` in `nexus-net/tests/common`.
