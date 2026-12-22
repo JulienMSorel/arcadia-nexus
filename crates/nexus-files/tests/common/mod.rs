@@ -1,8 +1,10 @@
-//! A small test client for the file protocol (the real client is P3-02).
+//! A small test client for the file protocol (the real one is `nexus_files::FileClient`).
 //! It binds its socket to a chosen 127.0.0.x address, so the server sees
 //! that address as the caller's "virtual IP".
 
 #![allow(dead_code)]
+
+pub mod rig;
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream};
