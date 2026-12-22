@@ -85,7 +85,7 @@ wave 3.
 | P3-02 | 2 | File client and transfer manager in `nexus-files`: browse, download and upload queue with resume after a dropped tunnel, SHA-256 check at the end, cancel, progress events; transfer state machine without I/O | `nexus-files` | state-machine unit tests; integration test: a transfer cut halfway resumes and matches the source hash | P3-01 | done (#35, merged; tried by hand with P3-04) |
 | P3-03 | 2 | Run the file server inside the agent service and the "Carpetas" screen: add a folder (Windows folder picker), read-only or read-write, remove; who can use it (all owner devices); status of the service | `nexus-app`, `i18n` | matches the picked mockup; en + es; shares survive a restart; the server stops serving a removed share at once | P3-00, P3-01 | review (#34, merged; ONBOARDING 6.10 pending) |
 | P3-06 | 2 | Per-port guest access in the window: "Quitar acceso" in the Minecraft and Invites screens takes away one port (P3-05 API) instead of removing the device; `status.json` carries each peer's reach | `nexus-app`, `i18n` | en + es; view-model tests; removing the last port offers to remove the device | P3-05 | review (#32, merged; ONBOARDING 6.6, 6.8 pending) |
-| P3-04 | 3 | Explorer screen: owner devices and their shares, breadcrumbs, list with size and date, download and upload (drag and drop from Windows), new folder, rename, move, delete with confirmation and restore, transfer list with progress, pause, resume and cancel | `nexus-app`, `i18n` | matches the picked mockup; en + es; works over the relay as well as direct | P3-00, P3-02, P3-03 | running |
+| P3-04 | 3 | Explorer screen: owner devices and their shares, breadcrumbs, list with size and date, download and upload (drag and drop from Windows), new folder, rename, move, delete with confirmation and restore, transfer list with progress, pause, resume and cancel | `nexus-app`, `i18n` | matches the picked mockup; en + es; works over the relay as well as direct | P3-00, P3-02, P3-03 | review (#37, merged; ONBOARDING 6.11 pending) |
 
 Phase 3 is done when, from the laptop on a phone hotspot, Greg opens a
 folder the PC shares, downloads a file of several GB that resumes after
@@ -93,3 +93,44 @@ the network is cut, uploads, renames, moves and deletes in a read-write
 share and restores the deleted file; a read-only share refuses every
 write; and from a guest device `Test-NetConnection 100.64.0.1 -Port 41642`
 fails.
+
+## Phase 4: own remote screen (proposed 2026-12-22, not started)
+
+See and control one of Greg's own Windows devices from another, also on
+Windows Home. Decisions: HANDOFF section 2 (2026-12-22).
+
+Design (coordinator): the host listens on **TCP 41643 on the virtual IP
+only**, for owner devices only, and only when remote screen was turned on
+at that device (off by default; turning it on asks for administrator
+rights, like the shares). The service runs in session 0 and cannot see the
+desktop, so it starts a helper as SYSTEM in the session on the screen; the
+helper captures (DXGI Desktop Duplication, which gives the secure desktop
+only to SYSTEM) and injects input. Video is H.264 through Windows' own
+Media Foundation, hardware encoder first, so no codec ships with the app.
+Picture and input travel inside the WireGuard tunnel, never through the
+coordinator in the clear (rule 2).
+
+Open risk: since the January 2026 updates Windows' credential dialogs take
+input only from trusted local sources (Microsoft KB5080542). The article
+names elevated and UIAccess apps as trusted, not SYSTEM services, so
+typing the password on the lock screen may not work. P4-01 finds out
+before anything is built on it.
+
+| Id | Wave | Goal | May change | Done when | Depends | Status |
+|----|------|------|------------|-----------|---------|--------|
+| P4-00 | 1 | Mockups (coordinator, Oro arcano): choosing a device, the session window (monitor, quality, sound, clipboard, disconnect), the switch "Allow remote screen", the notice on the controlled device | artifact only | Greg approves them | - | proposed |
+| P4-01 | 1 | Feasibility test: a small example that, started as SYSTEM in the user's session, captures and types on the normal desktop, a UAC prompt and the lock screen, and measures capture and encoding | `nexus-screen` (examples), docs | Greg runs it once on the PC and the laptop; the result table is in ONBOARDING; Greg decides whether the lock screen is in the phase | - | proposed |
+| P4-02 | 1 | Protocol and rules without I/O: messages, versions, limits, input events, who may connect, one session at a time, quality that adapts to the connection | `nexus-core` (`screen.rs`, one line in `lib.rs`) | unit tests: guest, unknown and switched-off device refused, hostile messages, quality steps | - | proposed |
+| P4-03 | 2 | Video: capture of a chosen monitor, H.264 encode and decode, only what changed, newest picture first when the connection is slow | `nexus-screen` | tests encode and decode made-up pictures; measured delay and CPU in the report | P4-01, P4-02 | proposed |
+| P4-04 | 2 | The controlled device: the service starts and watches the helper, mouse and keyboard, text clipboard, the switch with its elevated helper, the firewall rule, the visible notice with "Disconnect" | `nexus-app` (host modules), `i18n` | off by default; the notice cannot be hidden by the caller; keys are released when the connection ends; en + es | P4-00, P4-01, P4-02 | proposed |
+| P4-05 | 3 | The session window on the controlling device: picture, scaling, monitor choice, keyboard capture with a way out, clipboard switch, quality, reconnect | `nexus-app` (viewer modules), `i18n` | matches the approved mockup; en + es; works direct and over the relay | P4-03, P4-04 | proposed |
+| P4-06 | 3 | Sound of the controlled device: capture, compression, playback, mute | `nexus-screen` | tests with made-up sound; stays in step with the picture; off without a sound device | P4-03 | proposed |
+
+Phase 4 is done when, from the laptop on a phone hotspot, Greg turns to the
+PC at home with nobody there, sees the chosen monitor, works with mouse and
+keyboard, copies text both ways and hears its sound; the PC shows the
+notice; a device with the switch off refuses; and from a guest device
+`Test-NetConnection 100.64.0.1 -Port 41643` fails.
+
+Not in this phase: guests, waking a sleeping PC, several viewers at once,
+file transfer inside the session (the explorer does it), Android (phase 5).
