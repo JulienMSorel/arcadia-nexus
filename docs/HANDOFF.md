@@ -219,7 +219,18 @@ Read this before starting any work, and update it when you finish one.
     partial when added again, downloads start over. Possible follow-up:
     keep the queue on disk.
   - **Untested:** a real tunnel or relay, files of several GB, a full disk.
-- In progress: P3-04 (explorer screen), the last task of phase 3.
+- **P3-04 merged** (PR #37, 2026-12-22): the explorer, "Files" > "Browse":
+  folders of the owner's other devices, transfers, trash. The queue lives
+  with the app process (also in the tray); quitting with transfers asks.
+  - **Untested:** ONBOARDING 6.11 (real window, Windows' pickers and drag,
+    tunnel and relay, large files).
+- **All phase 3 code is merged.** Phase 3 closes when 6.10 and 6.11 pass
+  and a guest cannot reach TCP 41642.
+- **No phase was tried on two real machines yet**: manual tests 6.1 to
+  6.11 are all open. Phase 4 builds on the same tunnel and service, so try
+  them before its wave 2.
+- **Phase 4 is proposed** (TASKS.md, 2026-12-22), not started: waiting for
+  Greg's go-ahead.
 - Tests: never wait for a UDP datagram with a short `set_read_timeout` on
   Windows; one that arrives as the receive times out is lost (measured: 11
   of 12,000 with 20 ms). Use `recv_within` in `nexus-net/tests/common`.
@@ -251,6 +262,10 @@ Read this before starting any work, and update it when you finish one.
 | File service | TCP 41642 on the virtual IP only, inside the tunnel; caller identified by source virtual IP, owners only; shares stored on the sharing device, never on the coordinator (coordinator, 2026-12-09) |
 | Phase 3 mockups | Archivos (Explorar; Este equipo comparte) and Borrar y papelera: approved as published; deleted items go to a per-share trash on the sharing device, restorable for 30 days (Greg, 2026-12-09) |
 | Remote screen | Own implementation (works on Windows Home), phase 4 |
+| Remote screen: permission | Off by default; turned on once per device with administrator rights, then no one has to accept. The controlled device shows a visible notice with "Disconnect" (Greg, 2026-12-22) |
+| Remote screen: who | Only Greg's own devices; guests never (Greg, 2026-12-22) |
+| Remote screen: lock screen | Test first (P4-01) whether Windows lets the service show it and type there, then decide (Greg, 2026-12-22) |
+| Remote screen: extras | Monitor choice, text clipboard and sound are in phase 4 (Greg, 2026-12-22) |
 | App look | Three themes the user picks in Settings: **Oro arcano** (default; dark violet `#17131f`, gold `#e2b33c`, Cinzel titles, Inter text), **Grafito** (graphite `#121518`, steel blue `#5aa9e6`, Space Grotesk), **Claro** (white, vermilion `#e23d12`, Sofia Sans Condensed, Instrument Sans). Mockups: https://claude.ai/artifact/FPZ5ubjUyBPgnwHU8yr4Fv |
 
 ## 3. How Greg works
