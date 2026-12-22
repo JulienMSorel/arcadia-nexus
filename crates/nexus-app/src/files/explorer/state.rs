@@ -909,6 +909,22 @@ impl Explorer {
         }
     }
 
+    /// "No" to the open question.
+    pub fn close_dialog(&mut self) {
+        // It was sent already, and may have happened all the same.
+        if let Some(
+            Dialog::NewFolder {
+                at, call: Some(_), ..
+            }
+            | Dialog::Rename {
+                at, call: Some(_), ..
+            },
+        ) = self.dialog.take()
+        {
+            self.look_again(&at);
+        }
+    }
+
     /// Is the open question ready for a "yes"?
     pub fn dialog_problem(&self, t: &Texts) -> Option<String> {
         let entries = |at: &ShareRef, folder: &RelPath| -> Vec<&str> {
@@ -1074,10 +1090,6 @@ impl Explorer {
         }
     }
 
-    pub fn is_picking(&self) -> bool {
-        self.picking.is_some()
-    }
-
     /// Files and folders dropped onto the list.
     pub fn drop_files(&mut self, t: &Texts, paths: Vec<PathBuf>) {
         if self.dialog.is_some() || paths.is_empty() {
@@ -1209,4 +1221,4 @@ fn move_problem(t: &Texts, chosen: &Chosen, to: &RelPath) -> Option<String> {
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
-mod tests;
+pub mod tests;

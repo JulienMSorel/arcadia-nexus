@@ -24,6 +24,34 @@ const ME: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const PC: DeviceId = DeviceId(1);
 const PATIENCE: Duration = Duration::from_secs(60);
 
+/// An explorer as it is after loading, for drawing it without a device.
+#[derive(Default)]
+pub struct Sample {
+    pub network: Option<Network>,
+    pub shares: Vec<(DeviceId, Vec<ShareInfo>)>,
+    pub place: Place,
+    pub rows: Option<Vec<Row>>,
+    pub trash: Option<Vec<TrashItem>>,
+    pub error: Option<ClientError>,
+}
+
+impl Explorer {
+    pub fn sample(sample: Sample) -> Explorer {
+        let mut ex = Explorer::new(Arc::new(|| {}));
+        ex.network = sample.network;
+        for (id, shares) in sample.shares {
+            ex.shares.entry(id).or_default().value = Some(shares);
+        }
+        ex.place = sample.place;
+        ex.trash_count.value = sample.trash.as_ref().map(|t| t.len() as u32);
+        ex.listing.value = sample.rows.map(|r| Listing::new(r, Sort::default()));
+        ex.listing.error = sample.error.clone();
+        ex.trash.value = sample.trash;
+        ex.trash.error = sample.error;
+        ex
+    }
+}
+
 struct Rig {
     dir: tempfile::TempDir,
     rw: PathBuf,

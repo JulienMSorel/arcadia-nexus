@@ -1,7 +1,7 @@
 //! The window (eframe/egui): title bar, navigation with the status band,
 //! the devices list with its detail panel, Minecraft and Invites (owner
 //! devices only, [`minecraft`], [`invites`]), Files (owner devices only,
-//! [`files`]), Settings, and "coming in
+//! [`files`], [`explorer`]), Settings, and "coming in
 //! phase N" panels for the rest. A guest's device shows only the simple
 //! Minecraft view ([`guest`], P2-06).
 //! It reads `status.json` every two seconds and never writes the agent's
@@ -12,6 +12,7 @@
 //! Closing the window hides it; the tray icon brings it back or closes it
 //! for good (the service keeps the network running either way).
 
+mod explorer;
 mod files;
 mod guest;
 mod invites;
@@ -144,6 +145,9 @@ pub struct App {
     invites: invites::Invites,
     /// The Files screen (P3-03).
     files: files::Files,
+    /// Its explorer, with the transfers (P3-04). They live as long as the
+    /// app: neither another screen nor hiding the window stops them.
+    explorer: explorer::State,
     /// The Minecraft screens' server status (P2-06).
     minecraft: minecraft::Minecraft,
     /// The guest's simple view: Settings open, the leave confirmation.
@@ -223,6 +227,10 @@ impl App {
         let invites = invites::Invites::new(options.data.clone(), ctx.clone());
         let minecraft = minecraft::Minecraft::new(ctx.clone());
         let files = files::Files::new(&options.data, ctx.clone());
+        let explorer = {
+            let ctx = ctx.clone();
+            explorer::State::new(std::sync::Arc::new(move || ctx.request_repaint()))
+        };
         let mut app = App {
             data: options.data,
             prefs: options.prefs,
@@ -245,6 +253,7 @@ impl App {
             uninstall: uninstall::Uninstall::new(),
             invites,
             files,
+            explorer,
             minecraft,
             guest: guest::Guest::default(),
             shown: true,
@@ -347,11 +356,22 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
-    fn quit(&mut self) -> ! {
-        // Drop the tray icon first so it leaves the taskbar at once.
-        #[cfg(windows)]
-        drop(self.tray.take());
-        std::process::exit(0);
+    /// The next step of closing the app ([`explorer::quit`]).
+    fn quit(&mut self, ctx: &egui::Context, next: explorer::quit::Next) {
+        use explorer::quit::Next;
+        match next {
+            Next::Stay => {}
+            Next::Show => self.show(ctx),
+            Next::Hide => {
+                // The window and the tray icon leave at once; the process
+                // follows when the transfers have ended.
+                #[cfg(windows)]
+                drop(self.tray.take());
+                self.hide(ctx);
+            }
+            Next::Exit => std::process::exit(0),
+        }
+        explorer::quit::repaint(&self.explorer, ctx);
     }
 }
 
@@ -359,8 +379,13 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(wake) = self.wake.try_recv() {
             match wake {
+                // Not while it is closing for good.
+                Wake::Show if self.explorer.quit.is_ending() => {}
                 Wake::Show => self.show(ctx),
-                Wake::Quit => self.quit(),
+                Wake::Quit => {
+                    let next = explorer::quit::ask(&mut self.explorer);
+                    self.quit(ctx, next);
+                }
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -369,7 +394,8 @@ impl eframe::App for App {
         }
         if self.uninstall.poll(ctx, &self.texts) {
             // Uninstalled: exit, so the exe can be deleted.
-            self.quit();
+            let next = explorer::quit::end(&mut self.explorer);
+            self.quit(ctx, next);
         }
         if self.status_read.is_none_or(|t| t.elapsed() >= STATUS_EVERY) {
             self.read_status();
@@ -378,6 +404,9 @@ impl eframe::App for App {
         invites::tick(self);
         files::tick(self);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        explorer::tick(self, self.shown && !minimized);
+        let next = explorer::quit::poll(&mut self.explorer);
+        self.quit(ctx, next);
         minecraft::tick(self, self.shown && !minimized);
         #[cfg(windows)]
         if let Some(tray) = &self.tray {
@@ -390,6 +419,13 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         screens::window(self, ui);
+        let cx = explorer::Cx {
+            theme: self.theme,
+            t: &self.texts,
+            now: unix_now(),
+        };
+        let next = explorer::quit::show(&mut self.explorer, &cx, ui);
+        self.quit(&ui.ctx().clone(), next);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

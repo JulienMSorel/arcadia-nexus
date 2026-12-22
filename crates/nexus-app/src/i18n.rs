@@ -179,6 +179,7 @@ pub(crate) mod tests {
             include_str!("gui/explorer/trash.rs"),
             include_str!("gui/explorer/dialogs.rs"),
             include_str!("gui/explorer/transfers.rs"),
+            include_str!("gui/explorer/quit.rs"),
             include_str!("files/explorer/devices.rs"),
             include_str!("files/explorer/dates.rs"),
             include_str!("files/explorer/listing.rs"),

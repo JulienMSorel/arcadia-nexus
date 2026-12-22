@@ -127,7 +127,12 @@ pub fn delete_question(
             runs.push((if last { and } else { ", ".into() }, false));
         }
         if *kind == EntryKind::Dir {
-            runs.push((format!("{} ", t.t("files.delete.the_folder")), false));
+            let mut words = t.t("files.delete.the_folder");
+            if n == 0 {
+                // It starts the sentence.
+                words[..1].make_ascii_uppercase();
+            }
+            runs.push((format!("{words} "), false));
         }
         runs.push((quoted(name), true));
     }
@@ -537,6 +542,9 @@ pub mod tests {
         );
         let strong: Vec<&str> = body.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
         assert_eq!(strong, ["boceto-v2.psd", "música"]);
+
+        let folder = delete_question(&t, &two[1..], "Proyectos", "ArcadiaPC").1;
+        assert!(plain(&folder).starts_with("La carpeta música sale de Proyectos"));
 
         let (title, body) = delete_question(&t, &two[..1], "Proyectos", "ArcadiaPC");
         assert_eq!(title, "¿Mover «boceto-v2.psd» a la papelera?");

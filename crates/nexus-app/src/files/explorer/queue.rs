@@ -78,6 +78,13 @@ pub struct Item {
     pub away: bool,
 }
 
+impl Item {
+    /// Is there nothing left to do or to answer?
+    pub fn is_over(&self) -> bool {
+        self.view.state.is_finished() && self.conflicts == 0
+    }
+}
+
 /// An upload that ended: folders that show it need a fresh look.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landed {
@@ -324,9 +331,12 @@ impl Queue {
         }
     }
 
+    /// Takes what is over off the list, but not what waits for an answer.
     pub fn remove_finished(&mut self) {
         if let Some((_, manager)) = &self.manager {
-            manager.remove_finished();
+            for item in self.items.iter().filter(|i| i.is_over()) {
+                manager.remove(item.view.id);
+            }
         }
     }
 
@@ -426,6 +436,16 @@ pub struct Line {
     /// 0..=1.
     pub progress: Option<f32>,
     pub acts: Vec<Act>,
+}
+
+/// The order of the list: first what is not finished or waits for an
+/// answer, the oldest on top; then the rest, what ended last on top.
+pub fn order(items: &[Item]) -> Vec<usize> {
+    let (mut open, mut rest): (Vec<usize>, Vec<usize>) =
+        (0..items.len()).partition(|n| !items[*n].is_over());
+    rest.sort_by_key(|n| std::cmp::Reverse((items[*n].finished, *n)));
+    open.append(&mut rest);
+    open
 }
 
 fn file_name(view: &TransferView) -> String {
@@ -548,12 +568,9 @@ pub fn line(t: &Texts, item: &Item, now: u64) -> Line {
                 vec![Act::Retry, Act::Pause, Act::Cancel],
             )
         }
-        TransferState::Done if v.skipped => (
-            Mark::Done,
-            t.t("files.transfers.skipped"),
-            None,
-            vec![Act::Remove],
-        ),
+        TransferState::Done if v.skipped => {
+            (Mark::Done, t.t("files.transfers.skipped"), None, Vec::new())
+        }
         TransferState::Done => {
             let key = match v.direction {
                 Direction::Download => "files.transfers.downloaded",
@@ -570,7 +587,7 @@ pub fn line(t: &Texts, item: &Item, now: u64) -> Line {
                     &[("n", &v.left_out.to_string())],
                 ));
             }
-            (Mark::Done, joined(None, parts), None, vec![Act::Remove])
+            (Mark::Done, joined(None, parts), None, Vec::new())
         }
         TransferState::Failed(_) if item.conflicts > 0 => (
             Mark::Problem,
@@ -719,7 +736,7 @@ pub fn quit_question(t: &Texts, left: Unfinished) -> (String, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::files::explorer::devices::Peer;
     use crate::i18n::Lang;
@@ -789,6 +806,29 @@ mod tests {
         }
     }
 
+    impl Queue {
+        /// Puts transfers in the list without a queue behind them.
+        pub fn sample(&mut self, items: Vec<Item>) {
+            self.items = items;
+        }
+    }
+
+    /// One transfer for each of these.
+    pub fn samples(what: &[(Direction, TransferState)]) -> Vec<Item> {
+        ids(what.len())
+            .into_iter()
+            .zip(what)
+            .map(|(id, (direction, state))| {
+                let mut i = item(id, *direction, *state);
+                if *state == TransferState::Running {
+                    i.view.speed = Some(38 << 20);
+                    i.view.time_left = Some(Duration::from_secs(60));
+                }
+                i
+            })
+            .collect()
+    }
+
     #[test]
     fn lines_read_like_the_mockup() {
         let t = Texts::new(Lang::Es);
@@ -835,7 +875,7 @@ mod tests {
                 vec![Act::Answer, Act::Remove],
             ),
             (TransferState::Cancelled, vec![Act::Retry, Act::Remove]),
-            (TransferState::Done, vec![Act::Remove]),
+            (TransferState::Done, vec![]),
         ];
         for lang in [Lang::Es, Lang::En] {
             let t = Texts::new(lang);
@@ -855,6 +895,24 @@ mod tests {
         let mut wait = item(id, Direction::Upload, TransferState::Retrying(net));
         wait.view.retry_in = Some(Duration::from_millis(3200));
         assert!(line(&t, &wait, 0).detail.ends_with("Se reintenta en 4 s."));
+    }
+
+    #[test]
+    fn what_goes_on_is_on_top() {
+        let id = ids(1)[0];
+        let up = |state, at| {
+            let mut i = item(id, Direction::Upload, state);
+            i.finished = at;
+            i
+        };
+        let items = [
+            up(TransferState::Done, Some(10)),
+            up(TransferState::Running, None),
+            up(TransferState::Done, Some(30)),
+            up(TransferState::Failed(FailCode::AlreadyExists), Some(5)),
+            up(TransferState::Cancelled, Some(20)),
+        ];
+        assert_eq!(order(&items), [1, 3, 2, 4, 0]);
     }
 
     #[test]

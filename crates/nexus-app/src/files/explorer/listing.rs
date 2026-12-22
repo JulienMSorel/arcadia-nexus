@@ -145,10 +145,6 @@ impl Listing {
         self.rows.is_empty()
     }
 
-    pub fn sort(&self) -> Sort {
-        self.sort
-    }
-
     pub fn set_sort(&mut self, sort: Sort) {
         if self.sort != sort {
             self.sort = sort;
@@ -195,14 +191,6 @@ impl Listing {
 
     pub fn selected_count(&self) -> usize {
         self.selected.len()
-    }
-
-    /// The only chosen entry.
-    pub fn only_selected(&self) -> Option<&Row> {
-        match self.selected.len() {
-            1 => self.selected.first().map(|n| &self.rows[*n as usize]),
-            _ => None,
-        }
     }
 
     pub fn clear_selection(&mut self) {
