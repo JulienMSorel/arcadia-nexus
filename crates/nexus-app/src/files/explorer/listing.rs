@@ -392,7 +392,7 @@ mod tests {
                 "video-final.mp4"
             ]
         );
-        l.set_sort(l.sort().clicked(Column::Name));
+        l.set_sort(l.sort.clicked(Column::Name));
         assert_eq!(
             names(&l),
             [
@@ -403,7 +403,7 @@ mod tests {
                 "Boceto.psd"
             ]
         );
-        l.set_sort(l.sort().clicked(Column::Size));
+        l.set_sort(l.sort.clicked(Column::Size));
         assert_eq!(
             names(&l),
             [
@@ -414,13 +414,13 @@ mod tests {
                 "video-final.mp4"
             ]
         );
-        l.set_sort(l.sort().clicked(Column::Size));
+        l.set_sort(l.sort.clicked(Column::Size));
         assert_eq!(
             names(&l)[2..],
             ["video-final.mp4", "Boceto.psd", "notas.txt"]
         );
         assert_eq!(names(&l)[..2], ["música", "texturas"]);
-        l.set_sort(l.sort().clicked(Column::Modified));
+        l.set_sort(l.sort.clicked(Column::Modified));
         assert_eq!(
             names(&l),
             [
@@ -432,8 +432,8 @@ mod tests {
             ]
         );
         // The same column again turns it round, another starts upwards.
-        assert!(l.sort().clicked(Column::Modified).descending);
-        assert!(!l.sort().clicked(Column::Name).descending);
+        assert!(l.sort.clicked(Column::Modified).descending);
+        assert!(!l.sort.clicked(Column::Name).descending);
     }
 
     #[test]
@@ -441,10 +441,10 @@ mod tests {
         let mut l = Listing::new(mockup(), Sort::default());
         l.choose(2, How::One);
         assert_eq!(chosen(&l), ["Boceto.psd"]);
-        assert_eq!(l.only_selected().unwrap().name, "Boceto.psd");
+        assert_eq!(l.selected()[0].name, "Boceto.psd");
         l.choose(0, How::Toggle);
         assert_eq!(chosen(&l), ["música", "Boceto.psd"]);
-        assert_eq!(l.only_selected(), None);
+        assert_ne!(l.selected_count(), 1);
         l.choose(0, How::Toggle);
         assert_eq!(chosen(&l), ["Boceto.psd"]);
         l.choose(1, How::One);
