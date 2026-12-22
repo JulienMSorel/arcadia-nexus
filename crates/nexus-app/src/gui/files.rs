@@ -1,5 +1,5 @@
 //! "Archivos" (owner devices only), drawn to match the mockup
-//! `Carpetas.dc.html`: the tabs "Explorar" (P3-04; a short note for now)
+//! `Carpetas.dc.html`: the tabs "Explorar" (P3-04, [`super::explorer`])
 //! and "Este equipo comparte": the shared folders with their mode,
 //! "Cambiar" and "Dejar de compartir", and the form to share a folder.
 //!
@@ -11,31 +11,35 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect, Response, ScrollArea,
-    Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, text::LayoutJob, Align, Color32, CornerRadius, CursorIcon, FontId, Margin, Pos2, Rect,
+    Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 use super::join::{field_frame, focus_ring};
 use super::paint::{self, c};
 use super::screens::{child, heading, muted, notice};
-use super::{App, Screen};
+use super::{explorer, App, Screen};
 use crate::files::helper::{Change, Outcome};
 use crate::files::view::{self as model, Edit, Form, Row, RowState, Said};
 use crate::files::worker::{Answer, Ended, Local, Worker};
 use crate::i18n::Texts;
 use crate::icons::Icon;
 use crate::store::DataDir;
-use crate::theme::{size, Theme};
+use crate::theme::{size, Rgb, Theme};
 use crate::view::{agent_state, AgentState, Dot};
 
 /// How often the list is read again while the screen is open.
 const READ_EVERY: Duration = Duration::from_secs(2);
 const TABS_W: f32 = 340.0;
 const TABS_H: f32 = 38.0;
+/// In the explorer's narrow column a tab's name takes two lines.
+const TREE_TABS_H: f32 = 50.0;
 const FORM_W: f32 = 390.0;
 const ROW_BUTTON_H: f32 = 36.0;
 const FIELD_H: f32 = 40.0;
 const SHARE_H: f32 = 42.0;
+/// The name of a share, with room to see that it is too long.
+const NAME_LIMIT: usize = crate::files::policy::MAX_NAME_CHARS + 8;
 /// Narrower than this, the form goes under the list.
 const TWO_COLUMNS: f32 = 800.0;
 /// The least room for a share's name and folder next to its badge; with
@@ -43,7 +47,7 @@ const TWO_COLUMNS: f32 = 800.0;
 const ROW_TEXT_MIN: f32 = 170.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub(super) enum Tab {
     Explore,
     Shares,
 }
@@ -70,7 +74,7 @@ pub struct Files {
 impl Files {
     pub fn new(data: &DataDir, ctx: egui::Context) -> Files {
         Files {
-            tab: Tab::Shares,
+            tab: Tab::Explore,
             worker: Worker::start(data.path.clone(), Arc::new(move || ctx.request_repaint())),
             local: None,
             form: Form::default(),
@@ -181,6 +185,10 @@ pub fn screen(app: &mut App, ui: &mut Ui, main: Rect) {
         main.max - Vec2::new(24.0, 0.0),
     );
     let painter = ui.painter().clone();
+    if app.files.tab == Tab::Explore {
+        explore(app, ui, main);
+        return;
+    }
     let head = Rect::from_min_size(inner.min, Vec2::new(inner.width(), TABS_H));
     let title = heading(
         app,
@@ -193,25 +201,67 @@ pub fn screen(app: &mut App, ui: &mut Ui, main: Rect) {
         Pos2::new(title.max.x + 16.0, head.min.y),
         Vec2::new(TABS_W.min(head.max.x - title.max.x - 16.0), TABS_H),
     );
-    tabs(app, ui, &theme, strip);
-    let below = Rect::from_min_max(Pos2::new(inner.min.x, head.max.y + 14.0), inner.max);
-    match app.files.tab {
-        Tab::Explore => {
-            let mut ui = child(ui, below, "files-explore");
-            ui.set_max_width(640.0);
-            notice(
-                app,
-                &mut ui,
-                Dot::Offline,
-                &app.t("files.explore.title"),
-                &app.t("files.explore.body"),
-            );
-        }
-        Tab::Shares => shares(app, ui, below),
+    if let Some(tab) = tabs(ui, &theme, &app.texts, app.files.tab, strip) {
+        app.files.tab = tab;
     }
+    let below = Rect::from_min_max(Pos2::new(inner.min.x, head.max.y + 14.0), inner.max);
+    shares(app, ui, below);
 }
 
-fn tabs(app: &mut App, ui: &mut Ui, theme: &Theme, strip: Rect) {
+/// "Explorar": the explorer, with the title and the tabs over the devices.
+fn explore(app: &mut App, ui: &mut Ui, main: Rect) {
+    let theme = app.theme;
+    let left = Rect::from_min_size(main.min, Vec2::new(explorer::TREE_W, main.height()));
+    let right = Rect::from_min_max(Pos2::new(left.max.x, main.min.y), main.max);
+    let (tree, clicked) = tree_head(ui, &theme, &app.texts, Tab::Explore, left);
+    if let Some(tab) = clicked {
+        app.files.tab = tab;
+    }
+    let cx = explorer::Cx {
+        theme,
+        t: &app.texts,
+        now: app.now(),
+    };
+    explorer::draw(&mut app.explorer, &cx, ui, tree, right);
+}
+
+/// The title and the tabs in the explorer's left column, as in the mockup
+/// `Explorador.dc.html`; the room left under them, and the clicked tab.
+pub(super) fn tree_head(
+    ui: &mut Ui,
+    theme: &Theme,
+    t: &Texts,
+    open: Tab,
+    left: Rect,
+) -> (Rect, Option<Tab>) {
+    let painter = ui.painter().clone();
+    let line = c(theme.border);
+    paint::vline(&painter, left.max.x, left.min.y, left.max.y, line);
+    let font = paint::title(size::H1);
+    let em = theme.title_spacing_em;
+    let g = paint::spaced(&painter, &t.t("nav.files"), font, c(theme.text), em);
+    let (x, y) = (left.min.x + 20.0, left.min.y + 37.0);
+    paint::galley_mid(&painter, g, x, y, c(theme.text));
+    let strip = Rect::from_min_size(
+        left.min + Vec2::new(14.0, 64.0),
+        Vec2::new(left.width() - 28.0, TREE_TABS_H),
+    );
+    let clicked = tabs(ui, theme, t, open, strip);
+    let tree = Rect::from_min_max(
+        Pos2::new(strip.min.x, strip.max.y + 14.0),
+        left.max - Vec2::splat(14.0),
+    );
+    (tree, clicked)
+}
+
+/// Can the person see the explorer now?
+pub fn explorer_open(app: &App) -> bool {
+    app.screen == Screen::Files && app.files.tab == Tab::Explore
+}
+
+/// The two tabs; the one that was clicked.
+fn tabs(ui: &mut Ui, theme: &Theme, t: &Texts, open: Tab, strip: Rect) -> Option<Tab> {
+    let mut clicked = None;
     let painter = ui.painter().clone();
     let round = |px: u8| CornerRadius::same(px.min(theme.radius + 1));
     painter.rect(
@@ -234,7 +284,7 @@ fn tabs(app: &mut App, ui: &mut Ui, theme: &Theme, strip: Rect) {
         let response = ui
             .interact(r, ui.scope_id().with(("files-tab", k)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let active = app.files.tab == tab;
+        let active = open == tab;
         if active {
             // Claro's raised and title bar colours are nearly the same.
             let fill = if theme.dark {
@@ -251,14 +301,17 @@ fn tabs(app: &mut App, ui: &mut Ui, theme: &Theme, strip: Rect) {
         } else {
             (paint::body(13.0), c(theme.text_muted))
         };
-        let g = paint::line(&painter, &app.t(key), font, colour, w - 12.0);
-        let x = r.center().x - g.size().x / 2.0;
-        paint::galley_mid(&painter, g, x, r.center().y, colour);
+        let mut job = LayoutJob::simple(t.t(key), font, colour, w - 12.0);
+        job.halign = Align::Center;
+        let g = painter.layout_job(job);
+        let top = r.center().y - g.size().y / 2.0;
+        painter.galley(Pos2::new(r.center().x, top), g, colour);
         ring(ui, theme, &response, r);
         if response.clicked() {
-            app.files.tab = tab;
+            clicked = Some(tab);
         }
     }
+    clicked
 }
 
 /// What the person asked for in this frame.
@@ -345,7 +398,7 @@ fn banner(app: &App, ui: &mut Ui, agent: AgentState, rows: &[Row]) -> f32 {
     h
 }
 
-fn card(painter: &egui::Painter, theme: &Theme, rect: Rect, border: crate::theme::Rgb) {
+fn card(painter: &egui::Painter, theme: &Theme, rect: Rect, border: Rgb) {
     painter.rect(
         rect,
         paint::radius(theme),
@@ -356,7 +409,7 @@ fn card(painter: &egui::Painter, theme: &Theme, rect: Rect, border: crate::theme
 }
 
 /// The keyboard focus ring.
-fn ring(ui: &Ui, theme: &Theme, response: &Response, rect: Rect) {
+pub(super) fn ring(ui: &Ui, theme: &Theme, response: &Response, rect: Rect) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -368,7 +421,7 @@ fn ring(ui: &Ui, theme: &Theme, response: &Response, rect: Rect) {
 }
 
 /// Text that wraps, in the column.
-fn text(ui: &mut Ui, s: &str, font: FontId, colour: Color32) {
+pub(super) fn text(ui: &mut Ui, s: &str, font: FontId, colour: Color32) {
     let g = paint::wrapped(ui.painter(), s, font, colour, ui.available_width());
     let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
     ui.painter().galley(r.min, g, colour);
@@ -402,16 +455,32 @@ fn field_note(app: &App, ui: &mut Ui, s: &str) {
 
 /// How a button of this screen looks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Look {
+pub(super) enum Look {
     /// Raised, with a border.
     Plain,
     /// The same with the danger colours.
     Danger,
+    /// Filled with the danger colour: the "yes" of a question.
+    DangerFill,
     /// The accent fill.
     Primary,
 }
 
-fn button_width(ui: &Ui, s: &str) -> f32 {
+impl Look {
+    /// Fill, border and text.
+    pub(super) fn colours(self, theme: &Theme, enabled: bool) -> (Rgb, Rgb, Rgb) {
+        match self {
+            // Off: the plain look with muted text.
+            _ if !enabled => (theme.raised, theme.border, theme.text_muted),
+            Look::Plain => (theme.raised, theme.border, theme.text),
+            Look::Danger => (theme.raised, theme.danger_border, theme.danger),
+            Look::DangerFill => (theme.danger_fill(), theme.danger_border, theme.text),
+            Look::Primary => (theme.button, theme.button, theme.on_button),
+        }
+    }
+}
+
+pub(super) fn button_width(ui: &Ui, s: &str) -> f32 {
     let g = ui
         .painter()
         .layout_no_wrap(s.to_string(), paint::strong(size::DETAIL), Color32::WHITE);
@@ -437,13 +506,7 @@ fn button(
     if enabled {
         r = r.on_hover_cursor(CursorIcon::PointingHand);
     }
-    let (fill, border, fg) = match look {
-        // Off: the plain look with muted text.
-        _ if !enabled => (theme.raised, theme.border, theme.text_muted),
-        Look::Plain => (theme.raised, theme.border, theme.text),
-        Look::Danger => (theme.raised, theme.danger_border, theme.danger),
-        Look::Primary => (theme.button, theme.button, theme.on_button),
-    };
+    let (fill, border, fg) = look.colours(theme, enabled);
     let fill = if enabled && r.hovered() {
         c(fill).gamma_multiply(if theme.dark { 0.88 } else { 0.94 })
     } else {
@@ -580,7 +643,7 @@ fn list(app: &mut App, ui: &mut Ui, agent: AgentState, rows: &[Row]) {
 }
 
 /// The folder icon with its light fill.
-fn folder_icon(painter: &egui::Painter, theme: &Theme, rect: Rect) {
+pub(super) fn folder_icon(painter: &egui::Painter, theme: &Theme, rect: Rect) {
     let s = rect.width() / 24.0;
     let body = Rect::from_min_max(
         rect.min + Vec2::new(3.0, 7.0) * s,
@@ -755,10 +818,10 @@ fn share_row(app: &App, ui: &mut Ui, row: &Row, service_runs: bool, enabled: boo
 }
 
 /// A card with room for text and buttons, in the list.
-fn framed<R>(
+pub(super) fn framed<R>(
     ui: &mut Ui,
     theme: &Theme,
-    border: crate::theme::Rgb,
+    border: Rgb,
     pad: i8,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
@@ -831,7 +894,14 @@ fn edit_card(
             return ask_open(app, ui, row, rows, &mut edit, enabled, working);
         }
         label(app, ui, &app.t("files.edit.name"));
-        name_field(ui, &theme, "files-edit-name", &mut edit.name, !working);
+        name_field(
+            ui,
+            &theme,
+            "files-edit-name",
+            &mut edit.name,
+            NAME_LIMIT,
+            !working,
+        );
         let (problem, ready) = edit.check(&app.texts, row, known);
         if let Some(p) = problem {
             field_note(app, ui, &p);
@@ -926,7 +996,14 @@ fn label(app: &App, ui: &mut Ui, s: &str) {
     text(ui, s, paint::strong(13.0), c(app.theme.text_muted));
 }
 
-fn name_field(ui: &mut Ui, theme: &Theme, salt: &str, value: &mut String, enabled: bool) -> bool {
+pub(super) fn name_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    salt: &str,
+    value: &mut String,
+    limit: usize,
+    enabled: bool,
+) -> Response {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, FIELD_H), Sense::hover());
     let edit = egui::TextEdit::singleline(value)
@@ -938,11 +1015,11 @@ fn name_field(ui: &mut Ui, theme: &Theme, salt: &str, value: &mut String, enable
             Margin::symmetric(12, 11),
         ))
         .desired_width(w)
-        .char_limit(crate::files::policy::MAX_NAME_CHARS + 8)
+        .char_limit(limit)
         .interactive(enabled);
     let r = ui.put(rect, edit);
     focus_ring(ui, theme, &r);
-    r.changed()
+    r
 }
 
 /// "Solo lectura · recomendado" and "Lectura y escritura".
@@ -1051,7 +1128,15 @@ fn form(app: &mut App, ui: &mut Ui) {
 
         label(app, ui, &app.t("files.form.name"));
         let mut name = app.files.form.name.clone();
-        if name_field(ui, &theme, "files-form-name", &mut name, !working) {
+        let field = name_field(
+            ui,
+            &theme,
+            "files-form-name",
+            &mut name,
+            NAME_LIMIT,
+            !working,
+        );
+        if field.changed() {
             app.files.form.set_name(&name);
         }
         if let Some(e) = &view.name_error {

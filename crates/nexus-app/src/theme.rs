@@ -345,6 +345,12 @@ impl Theme {
         self.guest.over(self.bg, 0.08)
     }
 
+    /// The fill of the button that says yes to deleting: the danger
+    /// colour over the dialog, as the mockup's `#4a3340`.
+    pub fn danger_fill(&self) -> Rgb {
+        self.danger.over(self.surface, 0.22)
+    }
+
     /// Every text colour on every background the window draws it on
     /// (`what`, text, background). The UI uses no other combination; the
     /// unit test checks each one reaches [`MIN_TEXT_CONTRAST`].
@@ -420,6 +426,12 @@ impl Theme {
             ("recommended, hovered card", self.accent_text, self.raised),
             ("stop sharing button", self.danger, self.raised),
             ("button that is off", self.text_muted, self.raised),
+            // The explorer (P3-04).
+            ("mode of the open folder", self.accent_text, self.tint()),
+            ("yes to deleting", self.text, self.danger_fill()),
+            ("transfer name", self.text, self.nav),
+            ("transfer details", self.text_muted, self.nav),
+            ("clear finished link", self.accent_text, self.nav),
         ]
     }
 }

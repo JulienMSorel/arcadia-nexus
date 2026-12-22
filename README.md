@@ -138,8 +138,15 @@ Windows asks for permission at each change, because only an administrator
 may decide what the PC shares; Windows folders, program folders, AppData
 and whole drives or user folders are refused. `service install` adds a
 Windows Firewall rule for this, open only inside the private network.
-Browsing another device's folders comes next. Details:
-[docs/ONBOARDING.md, section 6.10](docs/ONBOARDING.md#610-share-folders-from-the-window-p3-03).
+
+"Browse" shows the folders your other devices share. Download files and
+folders, and where changes are allowed also upload (or drag from
+Windows), create folders, rename, move and delete. Transfers go on after
+a network cut and keep running with the window closed to the tray.
+Nothing is replaced without asking, and a replaced file does **not** go to
+the trash. Details: docs/ONBOARDING.md, sections
+[6.10](docs/ONBOARDING.md#610-share-folders-from-the-window-p3-03) and
+[6.11](docs/ONBOARDING.md#611-browse-another-devices-folders-p3-04).
 
 ## DuckDNS name and outside port check
 

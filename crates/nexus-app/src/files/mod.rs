@@ -23,6 +23,7 @@
 //! (`crate::gui::files`).
 
 pub mod acl;
+pub mod explorer;
 pub mod firewall;
 pub mod helper;
 pub mod list;

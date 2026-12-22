@@ -113,7 +113,7 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below); the client `FileClient` and the transfer queue `TransferManager` (P3-02, section below) |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
 | `nexus-screen` | lib | screen capture, video, input (phase 4) |
-| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7); runs the file service and has the Files screen (P3-03, section 6.10) |
+| `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7); runs the file service and has the Files screen (P3-03, section 6.10) with the explorer for the other devices' folders (P3-04, section 6.11) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
 
@@ -646,7 +646,7 @@ ArcadiaNexus.exe service start|stop|uninstall   # administrator
   latency or last seen; the detail panel shows connection (path,
   latency, transferred, encryption) and device cards and "Copy IP".
   Remote screen shows "Coming in phase N"; Minecraft (P2-06) and Files
-  (P3-03) are below.
+  (P3-03, P3-04) are below.
   The window reads `status.json` every 2 s and never writes the agent's
   files. Starting the exe again brings the running window forward (one
   window per Windows session). Started by a double click, it closes its
@@ -1277,7 +1277,7 @@ service in another folder (Greg's deploy folder) from before P3-03 needs
 `service uninstall`, `service install` and `service start` once; the
 screen says when the rule is missing.
 
-**Screen.** "Browse" is P3-04's (a short note for now). "This computer
+**Screen.** "Browse" is the explorer (P3-04, below). "This computer
 shares" has the list ("Change", "Stop sharing" with a confirmation in the
 row, missing folders marked) and "Share a folder" (Windows' folder picker
 on its own thread, name, read-only preselected). Going from read-only to
@@ -1288,6 +1288,66 @@ Tests: the policy with known folders passed in, access lists (real ones
 on temp folders), the helper on temp folders, the service on 127.0.0.1,
 rows, form and texts. Not covered: elevation, the real ProgramData, the
 firewall rule and the folder picker (section 6.10).
+
+### `nexus-app` explorer (P3-04)
+
+**Files > Browse** shows the folders the owner's other devices share. The
+logic is in `crates/nexus-app/src/files/explorer/` and knows nothing of
+egui; the screen is in `gui/explorer/`.
+
+- `state`: the controller, `Explorer`. Where the person is, what is
+  loaded, the open question. `tick` runs every frame, also while the
+  window is hidden.
+- `worker`: calls to the devices. Each has its own thread and a
+  connection from a small pool. `ask` returns a `Call`; dropping it (the
+  person left the folder) cancels the call, and an answer whose ticket
+  nothing waits for is ignored. A read on a kept connection that the
+  device had closed is asked once more on a new one; a change always
+  starts on a new one and is never repeated.
+- `queue`: the one `TransferManager`, the lines of the list, the
+  questions. `devices`, `listing`, `names`, `dates`, `texts`: pure.
+
+**Which devices.** Only peers with role owner in `status.json`, inside
+100.64.0.0/16, on `DEFAULT_PORT`. `ClientOptions.local_ip` is always this
+device's virtual IP; while that is not known nothing connects. If a
+device leaves the network, or its IP becomes another device's, its
+transfers are paused. A guest's device has no explorer.
+
+**Names are untrusted.** `names::show` writes invisible and
+direction-changing characters as `[U+202E]`, and long names lose their
+middle, never the extension. Nothing is ever opened or run: a double
+click on a file does nothing.
+
+**Nothing is replaced without an answer.** Everything is added with
+`Conflict::Ask`; `Conflict::Replace` exists only as the answer to the
+question, which says that the replaced file does not go to the trash. The
+question comes up by itself, so "Replace" can be clicked only after
+0.6 s. "Decide later" leaves "Answer..." on the row. When a trashed
+item's place is taken, restoring as "name (restored)" is offered
+(`trash_restore` with `to`).
+
+**Read-only shares** show their write buttons off, with the reason. The
+device's refusal is the real check: after `read_only` or
+`unknown_share` the list of shares is read again.
+
+**Quitting.** The queue lives in the app, not in the screen. "Quit" in the
+tray with unfinished transfers brings the window and asks. Then the
+window and the tray icon go at once, the queue is dropped on its own
+thread, and the process ends when that is done (6 s at most).
+Uninstalling does the same without asking.
+
+**Texts.** Every error code has `files.code.<as_str()>` in both
+languages. The test in `texts.rs` matches the enums without a wildcard,
+so a new code does not compile until it has a sentence. The device's own
+`message` is never shown. `Texts::tf` replaces in one pass, so a file
+called `{device}` stays as it is.
+
+Tests: `state_tests.rs` drives the controller and its worker against the
+real server on 127.0.0.1 (late answers, trash, restore, conflicts,
+read-only, not accepted, offline). `gui/explorer/tests.rs` draws every
+state without a window in the three themes, both languages and two
+sizes, and sends clicks and keys. Not covered: Windows' pickers, a real
+drag from Windows, hiding to the tray, a real tunnel (section 6.11).
 
 ### `nexus-ports` Minecraft server status (P2-03)
 
@@ -2010,8 +2070,8 @@ or the laptop joined as a guest) with 25565 on the PC, as in 6.7.
 ### 6.10 Share folders from the window (P3-03)
 
 Needs the PC and the laptop, both your own devices, with the service
-installed. The laptop's file browser is P3-04, so the laptop only checks
-that the port answers.
+installed. Here the laptop only checks that the port answers; browsing
+from it is section 6.11.
 
 1. Deploy the build on the PC. If the service was installed before this
    version, in an administrator terminal: `ArcadiaNexus.exe service
@@ -2049,6 +2109,66 @@ that the port answers.
     `shares.toml` is a new one.
 12. On a guest's PC there is no "Files" in the navigation.
 13. Check the three themes in Settings, in Spanish and English.
+
+### 6.11 Browse another device's folders (P3-04)
+
+Needs the PC and the laptop with this version, both your own devices, the
+service running on both, and section 6.10 done. On the **PC** share two
+folders: `D:\Test` as "Test" with read and write, and `D:\Fotos` as
+"Fotos", read-only. Put a file of at least 5 GB in `D:\Test`:
+`fsutil file createnew D:\Test\big.bin 5368709120`. Everything else is done
+on the **laptop**, in **Files > Browse**.
+
+1. **Browse.** The PC is in the list with "direct" or "via relay", and
+   no guest and not the laptop itself. Open "Test": name, size and date
+   are right. Sort by each column. Go into a folder and back with the
+   path at the top, then with only the keyboard (Tab to the list, arrows,
+   Enter, Backspace).
+2. **Large download with Wi-Fi cut.** Choose `big.bin`, "Download", pick a
+   folder. At about 30 % turn Wi-Fi off for 30 s: the row says that there
+   is no connection and when it tries again. Turn it on: it goes on from
+   where it was, not from 0. At the end it says "verified". Compare
+   `Get-FileHash` of both files. Meanwhile open Devices, then close the
+   window to the tray and open it again: the transfer kept going.
+3. **Upload to read-write.** In "Test", "Upload" > "Files..." with two
+   files, then "A folder...", then drag a file from Windows onto the
+   list. All three appear in the list by themselves and in `D:\Test` on
+   the PC.
+4. **Refused upload to read-only.** Open "Fotos": Upload, New folder,
+   Rename, Move and Delete are off and say why. Drag a file onto it: it
+   is refused and nothing is on the PC. Then open "Test" on the laptop,
+   change it to read-only on the PC, and at once try "New folder": the
+   PC refuses it and the buttons turn off. Change it back.
+5. **Existing file.** Upload a file that is already in "Test", with other
+   contents. The question says that a replaced file does not go to the
+   trash. "Skip": the PC's file is the same. Again, "Keep both": there is
+   a `name (2)`. Again, "Replace": the contents are the new ones and
+   the trash has no copy. Do the same with a download.
+6. **Cancel leaves nothing.** Start downloading `big.bin` again to an
+   empty folder and cancel it. `Get-ChildItem -Force` there shows no
+   `.nexus-part`. Copy `big.bin` to the laptop, upload it under another
+   name, and cancel at about 20 %: `Get-ChildItem -Force D:\Test` on the
+   PC shows no `.nexus-part` either.
+7. **Trash.** Delete a file and a folder: the question names both.
+   "Trash (2)" lists them. Restore the folder: it is back. Create a new
+   file with the name of the deleted one, then restore: it offers
+   "name (restored)" and the new file is untouched. Delete another file
+   and "Delete for good"; then "Empty the trash". Each asks first.
+8. **Over the relay.** Connect the laptop through a phone's hotspot (or
+   block UDP as in section 6.3) until the PC says "via relay". Repeat
+   step 2 with a file of about 500 MB and step 3 with a small file.
+9. **Quit with transfers.** During a download choose "Quit" in the tray:
+   the window asks and says that downloads start over. "Keep it open"
+   changes nothing. "Quit anyway": window and icon go at once, and after
+   a few seconds there is no `ArcadiaNexus.exe` window process and no
+   `.nexus-part`. Do it with an upload, start the app, upload the same
+   file: it goes on from where it was.
+10. **Offline.** Turn the PC off, or stop its service. Within about 3 min
+    it says "seen ... ago", opening a folder says it is offline, and
+    after it is back the folder loads by itself.
+11. On a guest's PC there is no "Files" in the navigation.
+12. Check the three themes, in Spanish and English, at the smallest
+    window size too.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 

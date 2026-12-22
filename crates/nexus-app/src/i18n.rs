@@ -86,11 +86,33 @@ impl Texts {
             .unwrap_or_else(|| key.to_string())
     }
 
-    /// [`Texts::t`] with `{name}` placeholders replaced.
+    /// [`Texts::t`] with `{name}` placeholders replaced. In one pass, so
+    /// a value that looks like a placeholder (a file may be called
+    /// `{device}`) stays as it is.
     pub fn tf(&self, key: &str, args: &[(&str, &str)]) -> String {
-        args.iter().fold(self.t(key), |text, (name, value)| {
-            text.replace(&format!("{{{name}}}"), value)
-        })
+        let text = self.t(key);
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find('{') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let known = args.iter().find_map(|(name, value)| {
+                let after = rest[1..].strip_prefix(name)?.strip_prefix('}')?;
+                Some((value, after))
+            });
+            match known {
+                Some((value, after)) => {
+                    out.push_str(value);
+                    rest = after;
+                }
+                None => {
+                    out.push('{');
+                    rest = &rest[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
     }
 }
 
@@ -152,6 +174,19 @@ pub(crate) mod tests {
             include_str!("files/policy.rs"),
             include_str!("files/service.rs"),
             include_str!("files/view.rs"),
+            include_str!("gui/explorer/mod.rs"),
+            include_str!("gui/explorer/list.rs"),
+            include_str!("gui/explorer/trash.rs"),
+            include_str!("gui/explorer/dialogs.rs"),
+            include_str!("gui/explorer/transfers.rs"),
+            include_str!("gui/explorer/quit.rs"),
+            include_str!("files/explorer/devices.rs"),
+            include_str!("files/explorer/dates.rs"),
+            include_str!("files/explorer/listing.rs"),
+            include_str!("files/explorer/names.rs"),
+            include_str!("files/explorer/queue.rs"),
+            include_str!("files/explorer/state.rs"),
+            include_str!("files/explorer/texts.rs"),
         ];
         let mut keys = Vec::new();
         for source in sources {
@@ -233,5 +268,13 @@ pub(crate) mod tests {
             "El túnel con 100.64.0.1 está activo."
         );
         assert_eq!(t.t("agent.no.such.key"), "agent.no.such.key");
+        // A value never fills a hole of another one.
+        assert_eq!(
+            t.tf(
+                "files.exists.title.remote",
+                &[("name", "{place}{"), ("place", "{name}")]
+            ),
+            "«{place}{» ya existe en {name}"
+        );
     }
 }

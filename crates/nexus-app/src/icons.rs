@@ -41,13 +41,29 @@ pub enum Icon {
     Lock,
     /// A pencil: a share other devices may change.
     Pencil,
+    /// Uploads.
+    ArrowUp,
+    /// Downloads.
+    ArrowDown,
+    /// "New folder".
+    FolderPlus,
+    /// A file, one with a play mark, and one with lines.
+    File,
+    FileVideo,
+    FileText,
+    /// Finished well; a ticked box.
+    Check,
+    /// Something went wrong or waits for an answer.
+    Alert,
 }
 
 impl Icon {
     /// Stroke width in viewBox units.
     pub fn stroke(self) -> f32 {
         match self {
-            Icon::Nexus | Icon::Plus => 2.0,
+            Icon::Nexus | Icon::Plus | Icon::ArrowUp | Icon::ArrowDown => 2.0,
+            Icon::Check => 2.2,
+            Icon::File | Icon::FileVideo | Icon::FileText => 1.6,
             _ => 1.8,
         }
     }
@@ -202,6 +218,56 @@ impl Icon {
                     (4.0, 16.0),
                 ]),
             ],
+            Icon::ArrowUp => vec![
+                line(&[(12.0, 19.0), (12.0, 5.0)]),
+                line(&[(6.0, 11.0), (12.0, 5.0), (18.0, 11.0)]),
+            ],
+            Icon::ArrowDown => vec![
+                line(&[(12.0, 5.0), (12.0, 19.0)]),
+                line(&[(5.0, 12.0), (12.0, 19.0), (19.0, 12.0)]),
+            ],
+            Icon::FolderPlus => {
+                let mut shapes = Icon::Folder.shapes();
+                shapes.push(line(&[(12.0, 10.5), (12.0, 15.5)]));
+                shapes.push(line(&[(9.5, 13.0), (14.5, 13.0)]));
+                shapes
+            }
+            Icon::File => vec![
+                Closed(vec![
+                    (14.0, 3.0),
+                    (6.0, 3.0),
+                    (4.6, 3.6),
+                    (4.0, 5.0),
+                    (4.0, 19.0),
+                    (4.6, 20.4),
+                    (6.0, 21.0),
+                    (18.0, 21.0),
+                    (19.4, 20.4),
+                    (20.0, 19.0),
+                    (20.0, 9.0),
+                ]),
+                line(&[(14.0, 3.0), (14.0, 9.0), (20.0, 9.0)]),
+            ],
+            Icon::FileVideo => {
+                let mut shapes = Icon::File.shapes();
+                shapes.push(Closed(vec![(10.0, 12.0), (15.0, 15.0), (10.0, 18.0)]));
+                shapes
+            }
+            Icon::FileText => {
+                let mut shapes = Icon::File.shapes();
+                shapes.push(line(&[(8.0, 13.0), (16.0, 13.0)]));
+                shapes.push(line(&[(8.0, 17.0), (13.0, 17.0)]));
+                shapes
+            }
+            Icon::Check => vec![line(&[(5.0, 12.0), (10.0, 17.0), (19.0, 7.0)])],
+            Icon::Alert => vec![
+                Circle {
+                    c: (12.0, 12.0),
+                    r: 9.0,
+                },
+                line(&[(12.0, 7.5), (12.0, 13.0)]),
+                line(&[(12.0, 16.0), (12.0, 16.6)]),
+            ],
         }
     }
 }
@@ -331,6 +397,14 @@ mod tests {
             Icon::Cube,
             Icon::Lock,
             Icon::Pencil,
+            Icon::ArrowUp,
+            Icon::ArrowDown,
+            Icon::FolderPlus,
+            Icon::File,
+            Icon::FileVideo,
+            Icon::FileText,
+            Icon::Check,
+            Icon::Alert,
         ] {
             let shapes = icon.shapes();
             assert!(!shapes.is_empty());
