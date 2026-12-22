@@ -19,7 +19,5 @@ pub mod listing;
 pub mod names;
 pub mod queue;
 pub mod state;
-#[cfg(test)]
-mod state_tests;
 pub mod texts;
 pub mod worker;

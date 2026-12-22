@@ -103,6 +103,20 @@ pub enum Done {
     Picked(Vec<PathBuf>),
 }
 
+impl Done {
+    /// Did the connection break under this question?
+    fn is_cut(&self) -> bool {
+        let error = match self {
+            Done::Shares(r) => r.as_ref().err(),
+            Done::List(r) => r.as_ref().err(),
+            Done::TrashCount(r) => r.as_ref().err(),
+            Done::Trash(r) => r.as_ref().err(),
+            Done::Changed(_) | Done::Picked(_) => None,
+        };
+        matches!(error, Some(ClientError::Network(NetworkError::Closed)))
+    }
+}
+
 #[derive(Debug)]
 pub struct Answer {
     pub ticket: u64,
@@ -138,13 +152,12 @@ const IDLE_FOR: Duration = Duration::from_secs(100);
 struct Pool(Mutex<Vec<(Host, FileClient, Instant)>>);
 
 impl Pool {
-    fn take(&self, host: Host) -> FileClient {
+    /// A connection that is still open, as far as this side knows.
+    fn take(&self, host: Host) -> Option<FileClient> {
         let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
         idle.retain(|(_, _, since)| since.elapsed() < IDLE_FOR);
-        match idle.iter().rposition(|(h, _, _)| *h == host) {
-            Some(at) => idle.swap_remove(at).1,
-            None => FileClient::new(host.addr, host.options()),
-        }
+        let at = idle.iter().rposition(|(h, _, _)| *h == host)?;
+        Some(idle.swap_remove(at).1)
     }
 
     fn give_back(&self, host: Host, mut client: FileClient, token: &CancelToken) {
@@ -214,7 +227,23 @@ impl Worker {
         let (pool, mine) = (self.pool.clone(), token.clone());
         let if_not = failed(&job, ClientError::Network(NetworkError::Connect));
         self.start(token, if_not, move || {
-            let mut client = pool.take(host);
+            // The device may have closed a kept connection long ago (it
+            // was restarted, say). That is no news about the device now, so
+            // a question is asked again on a new connection. A change is
+            // not repeated: it gets a new one from the start.
+            let kept = match &job {
+                Job::Change { .. } => None,
+                _ => pool.take(host),
+            };
+            if let Some(mut client) = kept {
+                client.set_cancel_token(mine.clone());
+                let done = run(&mut client, job.clone());
+                if !done.is_cut() {
+                    pool.give_back(host, client, &mine);
+                    return done;
+                }
+            }
+            let mut client = FileClient::new(host.addr, host.options());
             client.set_cancel_token(mine.clone());
             let done = run(&mut client, job);
             pool.give_back(host, client, &mine);

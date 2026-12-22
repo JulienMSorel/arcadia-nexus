@@ -535,6 +535,14 @@ impl Explorer {
             .flat_map(|n| n.peers.iter().filter(|p| p.online).map(|p| p.id))
             .collect();
         let before = std::mem::replace(&mut self.network, network);
+        if self.network.is_none() {
+            // Nothing may be called now. When it is back, the screen loads
+            // again.
+            self.listing.call = None;
+            self.trash.call = None;
+            self.trash_count.call = None;
+            self.shares.clear();
+        }
         let network = self.network.as_ref();
         self.shares
             .retain(|id, _| network.is_some_and(|n| n.peer(*id).is_some()));
@@ -1016,6 +1024,20 @@ impl Explorer {
         Some(self.worker.ask(host, Job::Change { share, change }))
     }
 
+    /// This device can use no shared folder any more (it is a guest's):
+    /// forgets everything, transfers too.
+    pub fn close(&mut self) {
+        self.meet(None);
+        self.go(Place::Nowhere);
+        self.dialog = None;
+        self.asks.clear();
+        self.works.clear();
+        self.picking = None;
+        self.problem = None;
+        // It ends on a thread of its own.
+        self.queue.stop();
+    }
+
     // ----------------------------------------------------------- transfers
 
     fn source(&self, at: &ShareRef) -> Source {
@@ -1184,3 +1206,7 @@ fn move_problem(t: &Texts, chosen: &Chosen, to: &RelPath) -> Option<String> {
         .find_map(|(name, _)| to.join(name).err());
     too_long.map(|e| texts::name_problem(t, &e))
 }
+
+#[cfg(test)]
+#[path = "state_tests.rs"]
+mod tests;
