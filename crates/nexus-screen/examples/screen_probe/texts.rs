@@ -100,11 +100,11 @@ PC desde otro de tus equipos. Toma unos 5 minutos, en 3 pasos.
 "STEP 1 of 3: the normal desktop
 
 A small window of this test opens at the top left. Do not touch the mouse
-or the keyboard for about 40 seconds, until this terminal says so.",
+or the keyboard for about 20 seconds, until this terminal says so.",
 "PASO 1 de 3: el escritorio normal
 
 Se abre una ventana pequeña de esta prueba arriba a la izquierda. No
-toques el mouse ni el teclado durante unos 40 segundos, hasta que esta
+toques el mouse ni el teclado durante unos 20 segundos, hasta que esta
 terminal lo diga.";
     step_uac:
 "STEP 2 of 3: a UAC prompt (the one that asks for administrator rights)

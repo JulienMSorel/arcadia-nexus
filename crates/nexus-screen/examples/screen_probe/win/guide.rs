@@ -388,7 +388,11 @@ fn steps(
         }
     }
     drop(window);
+    let hangs = no_answer(&answer);
     facts.merge(answer);
+    if hangs {
+        return Ok(());
+    }
 
     say(t.step_uac);
     if facts.answered("uac.secure_desktop") == Answer::No {
@@ -398,7 +402,12 @@ fn steps(
     let mut asked = Facts::default();
     asked.set("step", "uac");
     let limit = WAIT_UAC + WAIT_BACK + work;
-    facts.merge(step(installed, 2, asked, t.waiting_uac, limit, t)?);
+    let answer = step(installed, 2, asked, t.waiting_uac, limit, t)?;
+    let hangs = no_answer(&answer);
+    facts.merge(answer);
+    if hangs {
+        return Ok(());
+    }
 
     say(t.step_lock);
     enter(t.press_enter_next)?;
@@ -407,6 +416,11 @@ fn steps(
     let limit = WAIT_LOCK + WAIT_BACK + work;
     facts.merge(step(installed, 3, asked, t.waiting_lock, limit, t)?);
     Ok(())
+}
+
+/// The helper hangs or is gone: the next steps would only wait for nothing.
+fn no_answer(answer: &Facts) -> bool {
+    answer.get("error") == Some("no_answer")
 }
 
 /// Asks the helper for one step and waits for its answer.

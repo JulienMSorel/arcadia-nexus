@@ -112,7 +112,7 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below); the client `FileClient` and the transfer queue `TransferManager` (P3-02, section below) |
 | `nexus-ports` | lib | Minecraft Java server status (Server List Ping: `ping`, `ServerStatus`; P2-03, section below); later per-guest port sharing |
-| `nexus-screen` | lib | screen capture, video, input (phase 4) |
+| `nexus-screen` | lib | screen capture, video, input (phase 4); so far only the feasibility test `screen_probe` (P4-01, section below and 6.12) |
 | `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7); runs the file service and has the Files screen (P3-03, section 6.10) with the explorer for the other devices' folders (P3-04, section 6.11) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
@@ -1406,6 +1406,44 @@ cargo run -p nexus-ports --example mcstatus -- 127.0.0.1:25565
 It prints online/offline, latency, version and loader, players and
 sample, MOTD and whether there is a favicon.
 
+### `nexus-screen` feasibility test `screen_probe` (P4-01)
+
+The crate has no product code yet. `examples/screen_probe` is a program the
+owner of a PC runs by hand once (section 6.12), to find out whether the
+planned design works on a real PC:
+
+- The terminal (administrator, `win/guide.rs`) installs a temporary service,
+  `ArcadiaNexusScreenProbe`. The real service `ArcadiaNexus` is not touched.
+- The service (`win/service.rs`) duplicates **its own** LocalSystem token,
+  sets the session id to the one on the physical screen and starts the helper
+  on `winsta0\default`, in a job that ends with the service.
+- The helper (`win/helper.rs`) follows the desktop that has the keyboard
+  (`OpenInputDesktop`/`SetThreadDesktop`), captures with DXGI Desktop
+  Duplication and sends input with `SendInput`. It has no UIAccess and does
+  not try anything else when Windows refuses.
+- They talk through small text files in
+  `%ProgramData%\ArcadiaNexusScreenProbe`, which only SYSTEM and
+  administrators can open. There is no network.
+
+Limits built in: the only keys it knows are `1`, Backspace, Esc and Space
+(`keys.rs`, no Enter). On the lock screen it types two characters, so a PIN
+field, which submits by itself when full (4 characters at least), never does.
+Before every key and click it checks that the screen is still the one the
+step is about. A UAC prompt only gets mouse movement and Esc. On the normal
+desktop it clicks and types only into its own window.
+
+The service and its folder are removed at the end, on an error and on
+Ctrl+C. If the terminal is closed or killed, the service notices, ends the
+helper and deletes itself. What then stays, its program file and the pictures
+already in the person's folder, goes away with `screen_probe clean`, run from
+the same folder. Nothing runs longer than 15 minutes.
+
+The texts are in the example itself (`texts.rs`, en + es), not in `i18n/`:
+it is not part of the app. Its dependencies (`windows`, `windows-service`)
+are dev-dependencies, so the app does not get them. `cargo test` runs the
+tests of its pure parts; two more need an unlocked screen:
+`cargo test -p nexus-screen --example screen_probe -- --ignored`.
+
 ## 6. Build and test
 
 Everything is built and tested on Greg's PC (see CLAUDE.md):
@@ -2169,6 +2207,85 @@ on the **laptop**, in **Files > Browse**.
 11. On a guest's PC there is no "Files" in the navigation.
 12. Check the three themes, in Spanish and English, at the smallest
     window size too.
+
+### 6.12 Can the own remote screen work here? (P4-01)
+
+Once on the PC and once on the laptop, sitting in front of it (not over
+Remote Desktop). About 5 minutes, plus about 2 to build. Save your work and
+close anything private first: the test keeps small pictures of the screen.
+
+1. In a normal terminal, build it:
+   ```
+   cd "D:\Development\Arcadia Nexus\Repo"
+   cargo build --release -p nexus-screen --example screen_probe
+   ```
+2. Open the Start menu, type `terminal`, choose "Run as administrator" and:
+   ```
+   cd "D:\Development\Arcadia Nexus\Repo"
+   .\target\release\examples\screen_probe.exe
+   ```
+   It speaks the language of Windows; `--lang en` or `--lang es` changes it.
+   It says what it will do and waits for Enter.
+3. **Normal desktop.** Press Enter and touch nothing for about 20 s. A small
+   window with moving gold bars opens; the mouse moves into it.
+4. **UAC prompt.** Press Enter, then Start menu > `cmd` > "Run as
+   administrator". Do not answer the prompt: within about 10 s it closes by
+   itself. If it is still there after 20 s, choose "No".
+5. **Lock screen.** Read the text first, it is not visible while locked. If
+   the PC recognizes your face, cover the camera. Press Enter, then Win+L, and
+   touch nothing for 40 s: the cover lifts and two characters appear in the
+   field and go away. After two beeps, or 40 s, sign in as always.
+6. The terminal shows the result and writes it in English to
+   `screen-probe-result.txt`. Look at the pictures in
+   `screen-probe-pictures` (4, 5 and 6 are the sign-in field before typing,
+   after typing and after deleting) and compare them with the answers. Then
+   type D (B in Spanish) and Enter to delete them.
+7. Check that nothing is left: `sc.exe query ArcadiaNexusScreenProbe` says
+   error 1060, and `Test-Path "$env:ProgramData\ArcadiaNexusScreenProbe"` is
+   `False`. Otherwise, or if the test was interrupted:
+   `.\target\release\examples\screen_probe.exe clean`.
+8. Send the contents of `screen-probe-result.txt` to the coordinator. It has
+   the Windows build, the graphics card, the answers and the times, and no
+   names, paths or addresses. Neither file is ever committed (`.gitignore`).
+
+`screen_probe.exe local` measures only the speed, without administrator,
+input or pictures (under 30 s).
+
+What the answers mean for the design:
+
+| Result | Meaning |
+|--------|---------|
+| Normal desktop: picture, click and keyboard "yes" | The service + helper design works; P4-03 and P4-04 can be built on it |
+| Normal desktop: picture "no" | Capture has to change (another card on a laptop with two, or Windows Graphics Capture) before anything else |
+| UAC prompt: picture and keyboard "yes" | Prompts can be seen and answered from the other device |
+| UAC prompt: picture "yes", keyboard "no" | The session shows the prompt, but someone at the PC has to answer it |
+| UAC prompt: "the secure desktop did not appear in time" | Nobody opened a prompt in time (repeat it), or UAC does not use the secure desktop there (line "UAC on the secure desktop: no") |
+| Lock screen: field "yes" | The PC can be unlocked from the other device; the lock screen can be in the phase |
+| Lock screen: field "no", keyboard "yes" | Windows keeps the sign-in field for local keyboards (KB5080542): only a PC that is already unlocked can be used. We do not work around it |
+| Lock screen: field and keyboard "no" | Same for the phase; the lock screen can be shown but not used |
+| Lock screen: "unclear" or "not tested" | Look at the notes below the table and at pictures 4 to 6, and repeat it once |
+| Capture back in under about 500 ms | A short freeze when Windows switches; no special screen needed. Longer: the session window needs a "Windows is switching" notice |
+| Hardware encoder with low latency, worst time under 16 ms | 60 pictures per second at full size |
+| No hardware encoder, or it fails | The software encoder is the plan: its average has to stay under 33 ms (30 pictures per second), otherwise smaller pictures |
+
+The encoding times go from the captured picture on the graphics card to
+finished H.264, colour conversion included, with the whole picture scrolling:
+harder than normal work, easier than a video on the full screen. The first
+picture is listed apart because the encoder is still starting.
+
+Limits: only the main screen is tested, and a UAC prompt can open on another
+one (the keyboard answer is still right). An answer about the field comes
+from comparing pictures, so pictures 4 to 6 decide in case of doubt.
+
+Results:
+
+- PC: pending.
+- Laptop: pending.
+- Speed only (`local`, no administrator), 2026-12-22, Windows 11 Pro 26H2
+  build 26300, AMD Radeon 780M, 1920x1200 at 144 Hz: 144 pictures captured
+  per second; hardware `AMDh264Encoder` 7 ms on average, 16 ms worst, low
+  latency accepted; software encoder 7 ms on average, 13 ms worst, low
+  latency accepted; copy of a picture to memory 4 to 6 ms.
 
 ## 7. Libraries planned (all MIT/Apache/BSD compatible)
 
