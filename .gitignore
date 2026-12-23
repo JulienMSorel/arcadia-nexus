@@ -17,3 +17,6 @@ coordinator-data/
 # Coordinator settings and the DuckDNS token (P1-06): never commit
 duckdns.toml
 coordinator.toml
+# Pictures and result of the screen feasibility test (P4-01): they show the screen
+screen-probe-pictures/
+screen-probe-result.txt
