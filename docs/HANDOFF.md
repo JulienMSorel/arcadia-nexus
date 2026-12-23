@@ -229,8 +229,10 @@ Read this before starting any work, and update it when you finish one.
 - **No phase was tried on two real machines yet**: manual tests 6.1 to
   6.11 are all open. Phase 4 builds on the same tunnel and service, so try
   them before its wave 2.
-- **Phase 4 is proposed** (TASKS.md, 2026-12-22), not started: waiting for
-  Greg's go-ahead.
+- **Phase 4, wave 1 is running** (Greg, 2026-12-22): P4-01 (branch
+  `claude/P4-01-screen-probe`) and P4-02 (`claude/P4-02-screen-protocol`)
+  with workers; the P4-00 mockups ("Fase 4" row of the mockup canvas) wait
+  for Greg's approval. Waves 2 and 3 are not approved yet.
 - Tests: never wait for a UDP datagram with a short `set_read_timeout` on
   Windows; one that arrives as the receive times out is lost (measured: 11
   of 12,000 with 20 ms). Use `recv_within` in `nexus-net/tests/common`.
