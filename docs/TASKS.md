@@ -118,7 +118,7 @@ before anything is built on it.
 
 | Id | Wave | Goal | May change | Done when | Depends | Status |
 |----|------|------|------------|-----------|---------|--------|
-| P4-00 | 1 | Mockups (coordinator, Oro arcano): choosing a device, the session window (monitor, quality, sound, clipboard, disconnect), the switch "Allow remote screen", the notice on the controlled device | artifact only | Greg approves them | - | review |
+| P4-00 | 1 | Mockups (coordinator, Oro arcano): choosing a device, the session window (monitor, quality, sound, clipboard, disconnect), the switch "Allow remote screen", the notice on the controlled device | artifact only | Greg approves them | - | done (approved 2026-12-22) |
 | P4-01 | 1 | Feasibility test: a small example that, started as SYSTEM in the user's session, captures and types on the normal desktop, a UAC prompt and the lock screen, and measures capture and encoding | `nexus-screen` (examples), docs | Greg runs it once on the PC and the laptop; the result table is in ONBOARDING; Greg decides whether the lock screen is in the phase | - | running |
 | P4-02 | 1 | Protocol and rules without I/O: messages, versions, limits, input events, who may connect, one session at a time, quality that adapts to the connection | `nexus-core` (`screen.rs`, one line in `lib.rs`) | unit tests: guest, unknown and switched-off device refused, hostile messages, quality steps | - | running |
 | P4-03 | 2 | Video: capture of a chosen monitor, H.264 encode and decode, only what changed, newest picture first when the connection is slow | `nexus-screen` | tests encode and decode made-up pictures; measured delay and CPU in the report | P4-01, P4-02 | proposed |

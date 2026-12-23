@@ -231,8 +231,9 @@ Read this before starting any work, and update it when you finish one.
   them before its wave 2.
 - **Phase 4, wave 1 is running** (Greg, 2026-12-22): P4-01 (branch
   `claude/P4-01-screen-probe`) and P4-02 (`claude/P4-02-screen-protocol`)
-  with workers; the P4-00 mockups ("Fase 4" row of the mockup canvas) wait
-  for Greg's approval. Waves 2 and 3 are not approved yet.
+  with workers. Greg approved the P4-00 mockups ("Fase 4" row of the
+  mockup canvas: PantallaRemota, Sesion, AvisoControl). Waves 2 and 3 are
+  not approved yet.
 - Tests: never wait for a UDP datagram with a short `set_read_timeout` on
   Windows; one that arrives as the receive times out is lost (measured: 11
   of 12,000 with 20 ms). Use `recv_within` in `nexus-net/tests/common`.
