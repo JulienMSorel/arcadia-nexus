@@ -53,6 +53,7 @@ Arcadia Nexus joins your devices in one private network from any network
 | 41641 | UDP | WireGuard on every device (direct paths only; never the relay) |
 | 8443 | TCP | Coordinator API and relay (TLS, `/v1/relay`) on the PC |
 | 41642 | TCP | File service (shared folders, P3-01, P3-03) on every owner device, bound to its virtual IP only, inside the tunnel; never forwarded. `service install` adds the Windows Firewall rule |
+| 41643 | TCP | Remote screen (phase 4, P4-02) on an owner device where it was turned on, bound to its virtual IP only, inside the tunnel; never forwarded. The service and its firewall rule come with P4-04 |
 
 Only the PC forwards these two ports on the router. The coordinator keeps
 a DuckDNS name pointed at the PC's public IP, checks TCP 8443 from
@@ -107,7 +108,7 @@ the pinned fingerprint and the one-time token are the security.
 
 | Crate | Kind | Holds |
 |-------|------|-------|
-| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`), `files` (the file protocol's wire types and frames, `shares.toml` with `defaults_version`, `RelPath` path checks, `allowed_callers`; P3-01, section on `nexus-files`); no I/O |
+| `nexus-core` | lib | `identity` (X25519 key pair, WireGuard base64, private key redacted in `Debug`), `device` (id, name, public key, virtual IP, role owner, or guest with ports per owner device), `config` (TOML text with `defaults_version`; `parse`/`upgrade` fill new keys from defaults, keep unknown keys, reset wrong types), `permissions` (`may_see`, `may_reach`, `visible_peers`), virtual IPs (`vip`), `invite` (the one-line `nexus1:` invite code: encode, tolerant parse, CRC-32), `proto` (the coordinator API's `/v1` request/answer types and error codes, shared by coordinator and agent; `PeersResponse::for_device` applies `permissions`), `files` (the file protocol's wire types and frames, `shares.toml` with `defaults_version`, `RelPath` path checks, `allowed_callers`; P3-01, section on `nexus-files`), `screen` (the remote screen's protocol, session rules, quality control and `screen.toml`; P4-02, next section); no I/O |
 | `nexus-net` | lib | boringtun tunnels with a peer set that changes at runtime, wintun adapter, coordinator client (HTTPS, pinned certificate), agent loop (peers and endpoint kept in sync), per-peer direct/relay path and the relay client, guest port filter on every device (P2-01), static test-config tunnel (section 6.1); later hole punching |
 | `nexus-coord` | bin `ArcadiaNexusCoord.exe` | coordinator API, SQLite store, relay (TCP 8443), DuckDNS updater, outside port check |
 | `nexus-files` | lib | the file service on TCP 41642 (owner devices only): list, stat, hash, ranged download, upload with resume, new folder, rename, move, delete to a per-share trash with restore and purge; `shares.toml` load/save; limits (P3-01, section below); the client `FileClient` and the transfer queue `TransferManager` (P3-02, section below) |
@@ -116,6 +117,125 @@ the pinned fingerprint and the one-time token are the security.
 | `nexus-app` | bin `ArcadiaNexus.exe` | `join`, `run`, `status` (section 6.2), data folder, console texts `agent.*`; egui window with three themes, tray icon, Windows service, `status.json` (P1-07, section 6.4); friend installer: "Join a network" window, one administrator prompt, embedded `wintun.dll`, uninstall in Settings (P2-05, section 6.7); runs the file service and has the Files screen (P3-03, section 6.10) with the explorer for the other devices' folders (P3-04, section 6.11) |
 
 Texts: `i18n/en.json` and `i18n/es.json` (same keys in both).
+
+### `nexus-core` remote screen: protocol and rules (P4-02)
+
+`nexus_core::screen` has everything about the remote screen that needs no
+I/O. The clock (`now`, milliseconds) and random bytes are passed in.
+Capture and codecs are P4-03, the controlled device ("host") P4-04, the
+window ("viewer") P4-05, sound P4-06.
+
+**Who may connect.** The host listens on TCP **41643** on its virtual IP.
+`allowed_viewers(me, peers)` gives the **owner** peers by virtual IP, never
+this device, and nobody when this device is a guest. It is separate from
+the file service's list on purpose: a later change of the rules for
+folders must not open the screen. Anybody else is disconnected without a
+byte, also a guest who was given port 41643. A host that is off should
+still listen, so an owner device gets `switched_off` instead of a timeout.
+
+**Two TCP connections** to the same port:
+
+| Connection | Host to viewer | Viewer to host |
+|---|---|---|
+| control | state, monitors, sound, clipboard, ping, end | input, clipboard, choices, frame acknowledgements, ping, end |
+| media | pictures | only `Attach` |
+
+TCP delivers in order, so on one connection a big key frame would hold
+back sound, pings and the end of the session. The clipboard shares the
+control connection with input so that a text always arrives before the
+Ctrl+V typed after it; its cap keeps the wait short. The media connection
+may be cut and opened again within 15 s without ending the session. It is
+accepted only with the session's id (128 random bits, sent on the control
+connection, never shown by `Debug`) **and** from the same virtual IP; a
+second valid one replaces the first.
+
+**Wire format.** Both sides send the 4 bytes `NXS1`. Then frames: 4-byte
+big-endian length, 1 byte kind, body (length = 1 + body). Binary, big
+endian. The order is `Hello` (versions, codecs, clipboard) → `Hello`
+(chosen version) → `Start` (monitor, options, quality) → `Started`
+(session id, codec, state) and `Monitors`; then on the media connection
+`Attach` → `Attached` → pictures. `FrameHeader::decode` checks the length
+against the kind's limit before the body is read, and `decode` never
+panics. From a newer version: unknown kinds (up to 64 KiB), input events,
+flag bits and extra fields at the end are ignored, unknown values of the
+open lists become `Other(n)` (`unknown`). Anything else invalid ends the
+session with `protocol`.
+
+| Limit | Value |
+|---|---|
+| picture | 4 MiB, 8192 pixels per side |
+| sound packet | 16 KiB |
+| clipboard | 256 KiB of UTF-8; a longer text is not sent, never cut |
+| monitors | 16, names 128 bytes, 16384 pixels per side |
+| input | 64 events per message, 500 per second (bursts of 1000), text 255 bytes |
+| connections | 8 in all; 10 s to start, 15 s for the media connection |
+| silence | 15 s on the control connection; each side pings every second |
+
+**Stable names** (`as_str()`, for i18n keys). Refusals: `switched_off`,
+`busy`, `not_allowed`, `version`, `no_desktop`, `no_codec`, `bad_session`,
+`just_disconnected`. Endings: `viewer_closed`, `host_disconnected`,
+`switched_off`, `timeout`, `replaced`, `not_allowed`, `protocol`,
+`connection_lost`, `host_stopping`, `host_failed`; the viewer may
+reconnect by itself only after `connection_lost` and `timeout`. Host
+states: `desktop`, `protected` (lock screen or UAC, works), `protected_no_input`
+(visible only), `protected_hidden`, `no_desktop`. The protocol does not
+assume which of the protected ones Windows allows (P4-01).
+
+**Session rules** (`host::Host`, `viewer::Viewer`: feed them events,
+perform the actions they answer in order). One session per host; another
+device gets `busy`, the same device replaces its own old session (its
+connection broke and the host had not noticed). "Disconnect" on the host
+wins: the session is forgotten before the viewer is told, and nobody may
+start for 10 s. Switching the feature off, or the device leaving the
+owner's list, ends the session at once. `SessionStarted` (the notice)
+always comes before any picture. Input counts only while there is a media
+connection and the state takes input.
+
+**Input.** Keys are scancodes (the host's layout decides the character);
+characters without a key travel as text. Mouse positions are 0..=65535 of
+the named monitor, so an event for the previous monitor is dropped, not
+applied to the new one. The host lets go of everything the session
+pressed when it ends, when the monitor changes, the media connection is
+cut, the screen stops taking input or the viewer loses the focus
+(`ReleaseAll`). A release is never dropped by the rate limit, and a key
+the session did not press is never released.
+
+**Clipboard.** Text only, `\n` on the wire and `\r\n` on Windows. Each side
+remembers the text both have, so what arrives is not sent back. Only
+changes during the session travel; either side can switch it off.
+
+**Pictures and quality** (`flow`, `quality`). Encoded frames depend on the
+one before, so they are never queued or dropped: `FrameSender::next` is
+asked **before** encoding and says when the connection has room, counting
+what the viewer has not acknowledged (this includes the relay's buffers).
+`QualityControl` turns lateness, round trip, lost pictures and what was
+really delivered into bitrate (150 kbit/s to 20 Mbit/s), pictures per
+second and scale: down at once to 85 % of what arrives (or to 30 %), up
+10 % per second after 2 calm seconds. `automatic` balances, `sharp` keeps
+the size, `smooth` keeps the pictures per second.
+
+**`screen.toml`**, in the agent data folder next to `shares.toml`:
+
+```toml
+defaults_version = 1
+enabled = false     # may the owner's other devices control this one?
+clipboard = true    # allowed in a session
+sound = true
+```
+
+Only an administrator may write it, with the same access list, checks and
+elevated helper as `shares.toml` (P3-03): the service runs as SYSTEM, so
+whoever writes this file can hand over the whole device. No file, or one
+that cannot be read or trusted, means off; a value that is not true or
+false counts as false. The host obeys changes while a session runs.
+
+**Never log** messages, events or actions with `{:?}`: they hold what the
+person types and copies.
+
+Tests: every message round trip, cut, changed and random bytes, limits,
+refusals, both machines joined by encoded messages, and quality over a
+simulated good, slow, collapsing and dead connection. Not covered: real
+sockets, the tunnel, Windows input and clipboard, real encoders.
 
 ### `nexus-coord` (coordinator API, P1-02, P1-08; relay, P1-05; DuckDNS and outside checks, P1-06)
 
